@@ -1,179 +1,139 @@
 <div align="center">
 
-<img title="" src="./assets/mascot.png" alt="agy-whip-codex mascot" width="168" />
+<img src="./assets/mascot.png" alt="agy-whip-codex mascot" width="148" />
 
 # agy-whip-codex（Codex 监工）
 
-**让发散的 Gemini 帮你给严谨的 Codex 写任务书、抽鞭子验收。**  
-一个写给 **Antigravity（反重力） + OpenAI Codex** 双修玩家的轻量级原生插件小玩具。
+**让发散的 Gemini 给严谨的 Codex 写任务书、抽鞭子验收。**  
+面向 **Google Antigravity + OpenAI Codex** 的轻量原生插件。
+
+**简体中文** · [English](./README.en.md)
+
+[![Release](https://img.shields.io/github/v/release/kingrichsound/agy-whip-codex?style=flat-square&color=1d4ed8)](https://github.com/kingrichsound/agy-whip-codex/releases/latest)
+[![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A5%2020-339933?style=flat-square)](https://nodejs.org/)
+[![Protocol](https://img.shields.io/badge/Protocol-Official%20codex%20app--server-047857?style=flat-square)](https://openai.com/codex/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-047857?style=flat-square)](./LICENSE)
 
 </div>
 
 > [!NOTE]
-> **100% AI 生成声明**：本仓库所有代码、UI 样式、测试脚本与文档均 **100% 由 AI 生成（不含任何手工编写代码）**——从第一行代理代码到多轮交叉 Code Review、自查修 Bug、再到功能迭代，全部由 Antigravity（Gemini）指挥 Codex（GPT）在真实对话中协作完成。本项目定位为**个人开源玩具**，按 MIT 协议原样提供，欢迎自取魔改。
+> **100% AI 生成**：本仓库全部代码、样式、测试与文档均由 Antigravity（Gemini）与 Codex（GPT）在真实对话中协作生成，不含手工编写代码。定位为个人开源小工具，MIT 协议自取魔改。
 
----
-
-## 为什么要做这个小玩具？
-
-平时同时用 Gemini 和 GPT/Codex 写代码时，有一个非常明显的体感反差：
-
-- **GPT / Codex**：工程落地非常严谨、审代码挑刺极狠，但有时**防御心过重、偏保守**，面对模糊需求容易收着干；
-- **Gemini（Antigravity 主控）**：视野开阔、**思维更发散**，擅长快速梳理全局上下文、把模糊想法拆解成结构清晰的开发任务书。
-
-于是干脆做了这个反重力原生插件，让两者优势互补：
-
-1. **核心玩法**：你在 Antigravity 里随口点名让 Codex 干活 → Gemini 帮你读上下文、写清楚结构化任务书并派给本地官方 Codex → Codex 干完后由 Gemini 独立查 `git diff` 跑测试，不满意就顺着同一线程「抽鞭子」打回返工（带 2～3 轮止损上限）。
-2. **零日常打扰**：不塞常驻 `rules/AGENTS.md`，也不挂 `hooks.json` 拖慢平时对话；你不提 Codex 时它完全隐身，插件管理页还自带**一键总开关**。
-3. **主从过程全透明**：侧边栏不仅能看 Codex 的实时日志、最终回复和 `git diff`，还能切到 **「派活指令」Tab** 查看任务指令。每个任务保留最近 20 条指令，每条最多保存 32,000 个字符。
+- **纯官方协议直连**：仅调用本机官方 `codex app-server --stdio`，**不抓包、不碰 Cookie/OAuth、无第三方反代**；任务与黑板仅存本机 `${PLUGIN_DATA}`。
+- **零日常打扰**：不挂常驻 `AGENTS.md` 或 `hooks.json`，不提 Codex 时完全隐身；唯一可选外网请求为 6h 缓存的 GitHub 版本检查（设 `CODEX_OVERSEER_DISABLE_UPDATE_CHECK=1` 可关）。
 
 ---
 
 ## 界面预览
 
+<table>
+  <tr>
+    <th width="50%">浅色模式 · 任务监控与彩色 Git Diff</th>
+    <th width="50%">深色模式 · 多轮 Markdown 验收回复</th>
+  </tr>
+  <tr>
+    <td align="center" valign="top">
+      <img src="./assets/sidebar-preview.png" alt="浅色模式：剩余额度条、并行任务、工作区指示器与彩色 Git Diff" width="100%" />
+    </td>
+    <td align="center" valign="top">
+      <img src="./assets/preview-dark-markdown.png" alt="深色模式：多轮 Markdown 验收回复与龙语开关" width="100%" />
+    </td>
+  </tr>
+</table>
+
 <div align="center">
-  <img src="./assets/sidebar-preview.png" alt="Codex 监工侧边栏界面预览" width="760" />
+  <p><strong>会话级「协作黑板」· 置顶契约与多 Agent 异步留言</strong></p>
+  <img src="./assets/preview-board.png" alt="协作黑板：置顶契约与多 Agent 异步留言" width="480" />
 </div>
 
 ---
 
-## 顺手附带的免费赠品（彩蛋功能）
+## 核心特性
 
-本来只想做个“Gemini 帮 Codex 写提示词”的顺手小工具，结果写着写着顺手把这些协作能力也塞进去了，当作买一送多的赠品：
-
-- **极简浅色侧边监控台（MCP App）**：温润浅色 + 去线留白设计，支持在侧边栏实时切换账号下动态拉取的 Codex 模型、思考强度（`low` / `medium` / `high` / `xhigh` / `max` / `ultra`）与最高权限沙箱锁（`只读审查` / `工作区可写` / `完全权限`），支持运行中一键急停。
-- **事件触发式完成唤醒**：内置 `scripts/wait-job.mjs`，通过 `fs.watch` 监听本地完成信号，并每 5 秒补查一次信号文件。长任务可在 MCP 调用返回后继续后台运行。
-- **上下文隔离 + 按需查轨迹**：Codex 内部几十次工具调用默认不会倒灌进主对话上下文；需要排查黑箱过程时，主 Agent 可按需调用 `codex_trace` 分页抽查命令、退出码与补丁记录。
-- **并行多开 + Git Worktree 隔离**：支持同时派发多个不同角色的 Codex 并行干活，写代码任务可开启 `worktree: true` 自动分配独立 detached git worktree 避免互相踩踏，验收合并后再清理。
-- **按会话划分的「协作黑板」Tab**：每个 Antigravity 对话拥有单独的黑板文件，子代理的 `board-mcp.mjs` 工具按启动时传入的 `session_id` 和角色名读写。黑板支持置顶契约、多 Agent 异步留言以及在侧边栏直接留言。
-- **单向监工「龙语」小开关（L0–L3 彩蛋）**：侧边栏最底部藏了一个不显眼的 `L0 / L1 / L2 / L3` 胶囊开关（默认 `L0` 关闭，零额外 Token），也支持直接在聊天里口头让主 Agent 切档（如「把龙语调到 L2 / 关回 L0」）并同步落盘与点亮侧边栏。开启后仅作用于 **主控 Agent 发给 Codex 的派活指令、抽鞭子返工与协作黑板留言**——想围观“用比 GPT 还纯血的防御性法务龙语给 Codex 派活”时点开侧边栏即可，主聊天窗始终保持正常人话，且绝不污染代码、注释与硬技术规格。语料灵感改编自开源项目 [gpt-dragon-speak](https://github.com/2909603024qwj-spec/gpt-dragon-speak)（MIT License）。
-
----
-
-## 前置要求
-
-1. **Google Antigravity**（支持本地自定义插件与 MCP Apps 侧边栏）；
-2. **Node.js ≥ 20**（需在 `PATH` 中可用）；
-3. **新版 OpenAI Codex CLI 或 Codex Desktop**（需支持官方原生 `codex app-server --stdio` 协议，例如 Codex CLI ≥ `0.171` 或已安装的 Windows Codex Desktop，并已完成本机账号登录）。
-   - 可通过环境变量 `CODEX_BINARY_PATH` 指定 Codex 可执行文件。Windows 下插件会尝试探测 Codex Desktop 内置的 `codex.exe`，再回退到 Codex CLI。macOS 和 Linux 默认从 `PATH` 查找 `codex`。
-4. **Git**（克隆仓库、获取 Git Diff 和使用 worktree 时需要）。
+- **抗热重载独立 Runner**：每轮任务由 Double-Fork 独立进程执行，触发宿主重载不误杀在途任务，平时 0 常驻守护进程。
+- **剩余额度 & 静默更新**：顶栏下方微条原生读取 5h / 周剩余额度（API Key 自动静默降级）；按严格 SemVer 静默检查 GitHub 新版。
+- **工作区指示器 & 彩色 Diff**：卡片并排展示沙箱权限与工作区/Worktree 状态，详情一键复制路径；Diff 文件胶囊点击直开 Antigravity。
+- **多轮 Markdown & 一键抽鞭子**：共享 `原文 / MD` 切换（`marked` + `DOMPurify`），保留最近 20 轮回复与派活指令，可顺着原线程打回返工。
+- **并行 Worktree & 协作黑板**：支持多角色 detached Git worktree 并行施工、会话隔离黑板置顶契约与 `fs.watch` 事件唤醒。
+- **单向「龙语」彩蛋（L0–L3）**：底部可选开关，默认 `L0` 关闭；开启后仅作用于发给 Codex 的指令与黑板，不污染聊天与代码。
 
 ---
 
 ## 快速安装
 
-### 方式一：直接下载 Release 开箱即用包（推荐，免 `npm` 构建）
+**前置要求**：Google Antigravity · Node.js ≥ 20 · 已登录的官方 Codex CLI / Desktop（可用 `CODEX_BINARY_PATH` 指定）· Git
 
-前往 [GitHub Releases](https://github.com/kingrichsound/agy-whip-codex/releases/latest) 下载对应压缩包（已预编译 `dist/monitor.html` 并附带纯 JS 运行时依赖，Windows / macOS / Linux 全平台通用），直接解压到 `~/.gemini/config/plugins/` 下即可（解压后应为 `~/.gemini/config/plugins/agy-whip-codex/plugin.json`）：
+### 方式一：直接让 Gemini（Antigravity）帮你装（推荐）
 
-- **Windows**：下载 `agy-whip-codex-v*.zip`，解压到 `%USERPROFILE%\.gemini\config\plugins\`；
-- **macOS / Linux**：下载 `agy-whip-codex-v*.tar.gz`，执行：
+直接在 Antigravity 对话框发一句即可：
+
+> 「帮我安装一下这个 Antigravity 插件：https://github.com/kingrichsound/agy-whip-codex （优先下载最新 Release 解压到 `~/.gemini/config/plugins/agy-whip-codex`，拉不到就 git clone 后 `npm ci && npm run build:ui`）」
+
+### 方式二：下载 Release 开箱即用包（免构建）
+
+前往 [GitHub Releases](https://github.com/kingrichsound/agy-whip-codex/releases/latest) 下载压缩包，直接解压到 `~/.gemini/config/plugins/`（解压后为 `.../plugins/agy-whip-codex/plugin.json`）：
+
+- **Windows**：下载 `agy-whip-codex-v*.zip`，解压到 `%USERPROFILE%\.gemini\config\plugins\`
+- **macOS / Linux**：
   ```bash
-  mkdir -p "$HOME/.gemini/config/plugins"
-  tar -xzf agy-whip-codex-v*.tar.gz -C "$HOME/.gemini/config/plugins"
+  mkdir -p "$HOME/.gemini/config/plugins" && tar -xzf agy-whip-codex-v*.tar.gz -C "$HOME/.gemini/config/plugins"
   ```
 
-### 方式二：Git 源码克隆（3 步手动构建）
-
-把仓库克隆到 `~/.gemini/config/plugins/` 下，文件夹名随你取，比如 `agy-whip-codex`、`codex-overseer` 或 `codex-whip`。下面用 `agy-whip-codex` 举例，想改名就换掉第一行路径末尾的文件夹名。Antigravity 会按安装目录名自动分配 MCP 命名空间，主 Agent 按 `open_codex_monitor`、`codex_dispatch`、`codex_whip` 等工具名就能找到它们。
-
-#### Windows (PowerShell)
+### 方式三：Git 源码构建
 
 ```powershell
-$pluginDir = Join-Path $HOME '.gemini\config\plugins\agy-whip-codex'
-git clone https://github.com/kingrichsound/agy-whip-codex.git "$pluginDir"
-Set-Location -LiteralPath $pluginDir
-npm.cmd ci --no-audit --no-fund
-npm.cmd run build:ui
+# Windows (PowerShell)
+$p = Join-Path $HOME '.gemini\config\plugins\agy-whip-codex'
+git clone https://github.com/kingrichsound/agy-whip-codex.git "$p"; Set-Location "$p"; npm.cmd ci --no-audit --no-fund; npm.cmd run build:ui
 ```
-
-#### macOS / Linux
 
 ```bash
-plugin_dir="$HOME/.gemini/config/plugins/agy-whip-codex"
-git clone https://github.com/kingrichsound/agy-whip-codex.git "$plugin_dir"
-cd "$plugin_dir"
-npm ci --no-audit --no-fund
-npm run build:ui
+# macOS / Linux
+p="$HOME/.gemini/config/plugins/agy-whip-codex"
+git clone https://github.com/kingrichsound/agy-whip-codex.git "$p" && cd "$p" && npm ci --no-audit --no-fund && npm run build:ui
 ```
 
-### 方式三：直接让 Gemini（Antigravity）帮你装（最省心）
-
-懒得手动下载解压或敲命令？直接在 Antigravity 对话框里贴上仓库地址让它代劳即可：
-
-> 「帮我安装一下这个 Antigravity 插件：https://github.com/kingrichsound/agy-whip-codex （优先下载最新 Release 开箱即用包解压到 `~/.gemini/config/plugins/agy-whip-codex`，如果拉不到 Release 就 git clone 后 `npm ci && npm run build:ui`）」
-
-安装完成后无需重启，Antigravity 会自动发现该插件：
-
-- 在 **Customizations / 插件管理页** 找到 **Codex 监工** 即可一键开启或关闭；
-- 在右侧辅助栏点击 **`+` → Codex 监工**（或左侧导航栏的 **Codex 监工**）即可打开侧边监控与设置面板。
+无需重启，在 **Customizations** 开启或在右侧辅助栏点击 **`+` → Codex 监工** 即可使用。
 
 ---
 
-## 怎么用？
+## 常用口令
 
-平时不提 Codex 时，主 Agent 会照常直接干活，零额外开销。需要 Codex 出马时，在对话里直接自然语言点名即可（或输入技能名 `/codex-overseer`）：
+平时正常聊天零打扰，需要 Codex 时直接自然语言点名（或 `/codex-overseer`）：
 
-- **让 Gemini 拆需求并派给 Codex 写代码**：
-  > 「让 codex 实现 xxx 功能，完成后你帮我审查 git diff 并跑测试验收」
-- **双模型交叉只读 Review**：
-  > 「让 codex 只读 review 一下刚才改的这几个文件，找找潜在 bug 和边界问题」
-- **临时切换档位**：
-  > 「这次用 `xhigh` 强度让 codex 排查一下这个并发问题」
-- **并行多开 + 黑板协同（赠品玩法）**：
-  > 「并行派两个 codex 分别负责后端接口和前端页面，先在黑板置顶接口契约，开 worktree 各自开发」
-- **口头热切监工龙语档位（L0–L3 彩蛋）**：
-  > 「把龙语调到 L2，让 codex 只读 review 一下刚才的改动」 / 「把龙语关回 L0」
+- 「让 codex 实现 xxx，完成后你审一下 git diff 并跑测试验收」
+- 「让 codex 只读 review 一下刚才的改动，找潜在 bug 和并发边界」
+- 「用 `xhigh` 强度让 codex 排查这个问题」
+- 「开 worktree 并行派两个 codex 做前后端，先在黑板置顶接口契约」
 
-在侧边栏面板中，你还可以：
-
-- 调整默认子代理模型、思考强度与沙箱上限（保存后下一单立即生效，连上引擎后自动拉取你当前 Codex 账号真实可用的模型目录）；
-- 点开任意任务切换查看 **实时事件 / 派活指令 / Codex 回复 / Git Diff**；
-- 在任务底部直接输入批注，点 **「发回对话抽鞭子」** 让主 Agent 接着原线程要求 Codex 返工；
-- 在侧边栏最底部一键切换 **「龙语 L0 / L1 / L2 / L3」** 迷你胶囊（默认 `L0` 关闭），随时围观或关闭单向龙语整活。
+> **小提示**：手动点 `+` 重开侧边栏时 Antigravity 不会自动透传会话 ID，通过顶部会话下拉框点选或派发一次任务即可自动绑定。
 
 ---
 
-## 项目结构
+<details>
+<summary>展开查看项目结构</summary>
 
 ```text
 ./
-├── plugin.json                   # Antigravity 插件清单与快捷提示词
-├── mcp_config.json               # 注册本地 MCP Proxy Server
-├── package.json                  # Node.js 依赖与构建命令
-├── package-lock.json             # 锁定 npm 依赖版本
-├── assets/
-│   ├── logo.svg                  # 插件图标
-│   ├── mascot.png                # README 吉祥物
-│   └── sidebar-preview.png       # 侧边栏界面预览图
+├── plugin.json / mcp_config.json / package.json / THIRD_PARTY_NOTICES.md
+├── assets/                   # 图标、吉祥物与界面预览图
 ├── src/
-│   ├── server.mjs                # MCP Proxy（对接官方 codex app-server、异步信号、worktree、会话隔离）
-│   ├── board-store.mjs           # 多进程并发安全的会话级黑板存储
-│   ├── dragon-speak.mjs          # 单向监工龙语（L0–L3）按档裁剪与会话级增量去重
-│   └── ui/
-│       ├── index.html            # 浅色去线留白侧边栏模板
-│       └── app.ts                # MCP App 前端交互与实时监控逻辑
-├── scripts/
-│   ├── build-ui.mjs              # esbuild 单文件打包 + ESM 语法校验
-│   ├── board-mcp.mjs             # 注入给每个 Codex 线程的会话锁定版黑板 MCP
-│   └── wait-job.mjs              # 基于 fs.watch 的单/多任务事件触发等待器
-└── skills/
-    └── codex-overseer/
-        ├── SKILL.md              # 按需加载的监工抽鞭子 SOP
-        └── references/
-            └── dragon-speak-corpus.md  # 按需读取的龙语语感校准语料（MIT 署名）
+│   ├── server.mjs            # 热重载安全 MCP Proxy 与侧边栏接口
+│   ├── job-store.mjs         # 原子锁、任务/设置/模型/额度持久化
+│   ├── codex-runtime.mjs     # 官方 codex app-server 客户端、AppX 探测与 Worktree
+│   ├── rate-limits.mjs       # 剩余额度归一化与隐私过滤
+│   ├── workspace.mjs         # 跨平台工作区五态与路径缩写
+│   ├── update-check.mjs      # SemVer 2.0.0 与 GitHub Releases 静默检查
+│   ├── board-store.mjs       # 会话级并发安全黑板
+│   ├── dragon-speak.mjs      # 单向龙语（L0–L3）裁剪与去重
+│   └── ui/                   # index.html / app.ts / diff.ts / markdown.ts / html.ts
+├── scripts/                  # job-runner.mjs / build-ui.mjs / board-mcp.mjs / wait-job.mjs
+└── skills/codex-overseer/    # 按需加载的 SKILL.md 与龙语参考语料
 ```
 
----
-
-## 隐私与已知边界
-
-- **本地数据存储**：任务历史（含指令和回复）、默认设置、信号文件、黑板记录与临时 worktree 保存在 Antigravity 分配的 `${PLUGIN_DATA}` 本地目录。模型请求和账号鉴权由本机的 Codex 处理，插件通过 stdio 把任务指令交给 Codex，并复用其登录状态。
-- **已知小边界**：Antigravity 在用户手动点击 `+` 重开侧边栏或切换对话重载面板时不会自动透传当前会话 ID。为严格防止不同对话的任务与黑板混用，插件不会盲猜最近会话，而是提供一个轻量的**会话选择器**供手动点选；在对话内首次派活时则会自动绑定当前会话。
-
----
+</details>
 
 ## 致谢与 License
 
-- 本插件内置的单向监工「龙语」档位规则与语感校准语料（`skills/codex-overseer/references/dragon-speak-corpus.md`）引用并改编自开源 Skill 项目 **[gpt-dragon-speak](https://github.com/2909603024qwj-spec/gpt-dragon-speak)**（Copyright (c) 2026 silisle，MIT License）。
-- 本项目采用 [MIT License](./LICENSE) 开源。
+- 龙语规则与语料改编自 [gpt-dragon-speak](https://github.com/2909603024qwj-spec/gpt-dragon-speak)（MIT）；UI 构建期使用 [marked](https://github.com/markedjs/marked) 与 [DOMPurify](https://github.com/cure53/DOMPurify)（详见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)）。
+- 基于 [MIT License](./LICENSE) 开源。

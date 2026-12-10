@@ -28,10 +28,10 @@ pane.
 - Pass `session_id` from the current Antigravity `Conversation ID` in `<user_information>` when opening the monitor, dispatching, listing jobs, or looking up an individual job. This scopes the monitor and job lookups to the current conversation.
 - `open_codex_monitor` opens or refreshes the sidebar monitor (`Codex 监工`) bound to `session_id` and accepts optional `dragon_speak_level: "L0" | "L1" | "L2" | "L3"`.
   - Call `open_codex_monitor(session_id=<Conversation ID>)` before composing the first `codex_dispatch` prompt in a conversation. This binds the side pane and reads the current `dragon_speak` level. If the user requests live monitoring for a running job, call it with the same Conversation ID.
-- `codex_dispatch`: Starts a new Codex thread and turn. Along with `prompt` and `session_id`, accepts `title`, `cwd`, `sandbox`, `model`, `reasoning_effort`, `developer_instructions`, `wait_seconds`, `agent_name`, `worktree`, and `enable_board`.
-  - Omit `model` and `reasoning_effort` unless the user asks for a one-off override.
+- `codex_dispatch`: Starts a new Codex thread and turn. Along with `prompt` and `session_id`, accepts `title`, `cwd`, `sandbox`, `model`, `reasoning_effort`, `service_tier`, `developer_instructions`, `wait_seconds`, `agent_name`, `worktree`, and `enable_board`.
+  - Omit `model`, `reasoning_effort`, and `service_tier` unless the user asks for a one-off override (for `service_tier`, pass `default`, `fast`/`priority`, `ultrafast`, or `auto`/`inherit`).
   - Pass `sandbox: "read-only"` for research or Code Review requests.
-- `codex_whip`: Sends a follow-up turn on an existing Codex thread (`job_id`, `session_id`, `prompt`, optional `model`, `reasoning_effort`, `wait_seconds`), reapplies the current sandbox ceiling, and increments the whip counter.
+- `codex_whip`: Sends a follow-up turn on an existing Codex thread (`job_id`, `session_id`, `prompt`, optional `model`, `reasoning_effort`, `service_tier`, `wait_seconds`), reapplies the current sandbox ceiling, and increments the whip counter.
 - `codex_status`: Reads the job status, final Codex response, and frozen `git diff --stat`. Omit `job_id` to list jobs.
 - `codex_trace(job_id, ...)` reads timestamped execution events on demand. When you need to verify what Codex executed, pass `types: ["cmd", "patch", "tool", "search", "error"]` to inspect commands, exit codes, touched file paths, tool calls, and errors. Pass the returned `next_offset` as `offset` to read the next page. The default `limit` is 30 and the maximum is 100.
 - `codex_abort`: Sends a native `turn/interrupt` signal to stop a running job.

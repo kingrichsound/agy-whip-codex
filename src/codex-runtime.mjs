@@ -6,8 +6,9 @@ import os from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import {
-  DEFAULT_MODEL_PRESETS, EFFORT_SCHEMA, MAX_EVENTS_PER_JOB, MAX_LINE_BYTES, MAX_STORED_RESPONSE_CHARS,
-  addJobEvent, createJobStore, finishJobRecord, sliceTailSurrogateSafe, truncateDiffText,
+  DEFAULT_MODEL_PRESETS, EFFORT_SCHEMA, SERVICE_TIER_SCHEMA, MAX_EVENTS_PER_JOB, MAX_LINE_BYTES, MAX_STORED_RESPONSE_CHARS,
+  addJobEvent, createJobStore, finishJobRecord, formatServiceTierLabel, isSameServiceTier, normalizeServiceTier,
+  sliceTailSurrogateSafe, truncateDiffText,
 } from "./job-store.mjs";
 
 const DEFAULT_PLUGIN_ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -519,6 +520,44 @@ const TURN_EVENT_METHODS = new Set([
   "turn/diff/updated", "turn/completed", "error",
 ]);
 
+function parseModelServiceTiers(model) {
+  const rawTiers = model.serviceTiers ?? model.service_tiers;
+  if (Array.isArray(rawTiers)) {
+    const seen = new Set();
+    const tiers = [];
+    for (const entry of rawTiers) {
+      const parsedId = SERVICE_TIER_SCHEMA.safeParse(entry?.id ?? entry);
+      if (!parsedId.success || seen.has(parsedId.data)) continue;
+      seen.add(parsedId.data);
+      const rawName = typeof entry?.name === "string" ? entry.name.trim() : "";
+      const rawDescription = typeof entry?.description === "string" ? entry.description.trim() : "";
+      tiers.push({
+        id: parsedId.data,
+        name: (rawName || formatServiceTierLabel(parsedId.data)).slice(0, 64),
+        description: rawDescription.slice(0, 240),
+      });
+    }
+    return tiers;
+  }
+  const rawSpeedTiers = model.additionalSpeedTiers ?? model.additional_speed_tiers;
+  if (Array.isArray(rawSpeedTiers)) {
+    const seen = new Set();
+    const tiers = [];
+    for (const entry of rawSpeedTiers) {
+      const parsedId = SERVICE_TIER_SCHEMA.safeParse(entry);
+      if (!parsedId.success || seen.has(parsedId.data)) continue;
+      seen.add(parsedId.data);
+      tiers.push({
+        id: parsedId.data,
+        name: formatServiceTierLabel(parsedId.data),
+        description: "",
+      });
+    }
+    return tiers;
+  }
+  return undefined;
+}
+
 function parseListedModels(result) {
   const list = result?.data || result?.models || (Array.isArray(result) ? result : []);
   if (!Array.isArray(list)) return [];
@@ -527,6 +566,8 @@ function parseListedModels(result) {
     if (typeof id !== "string" || !id.trim()) return [];
     const displayName = model.displayName || model.display_name || id;
     const efforts = model.supportedReasoningEfforts || model.supported_reasoning_levels;
+    const serviceTiers = parseModelServiceTiers(model);
+    const defaultServiceTier = normalizeServiceTier(model.defaultServiceTier ?? model.default_service_tier) || undefined;
     return [{
       id: id.trim(),
       displayName: (typeof displayName === "string" && displayName.trim()) || id.trim(),
@@ -534,6 +575,8 @@ function parseListedModels(result) {
         const parsed = EFFORT_SCHEMA.safeParse(effort?.reasoningEffort ?? effort?.effort ?? effort);
         return parsed.success ? [parsed.data] : [];
       }) : [],
+      ...(serviceTiers !== undefined ? { serviceTiers } : {}),
+      ...(defaultServiceTier ? { defaultServiceTier } : {}),
     }];
   });
 }
@@ -1052,11 +1095,13 @@ class CodexAppServerClient {
     await this.applySandboxCeiling(job);
     if (job.cancelRequested) return;
 
+    const requestedTier = normalizeServiceTier(job.serviceTier);
     if (!conn.resumedThreads.has(job.threadId)) {
       const threadId = job.threadId;
       const params = {
         cwd: job.cwd,
         model: job.model,
+        ...(requestedTier ? { serviceTier: requestedTier } : {}),
         sandbox: job.sandbox,
         approvalPolicy: "never",
         config: threadConfig(job, this),
@@ -1068,8 +1113,21 @@ class CodexAppServerClient {
         if (!result?.thread?.id) throw new Error("codex app-server 未返回 thread.id");
         job.threadId = result.thread.id;
       }
+      const returnedTier = normalizeServiceTier(result?.serviceTier ?? result?.service_tier);
+      const tierChanged = Boolean(returnedTier && returnedTier !== job.resolvedServiceTier);
+      if (returnedTier) {
+        job.resolvedServiceTier = returnedTier;
+        if (requestedTier && !isSameServiceTier(requestedTier, returnedTier)) {
+          this.emitEvent(
+            conn,
+            job,
+            "tier",
+            `请求的 ${formatServiceTierLabel(requestedTier)} 未生效，Codex 实际使用 ${formatServiceTierLabel(returnedTier)} (${returnedTier})`
+          );
+        }
+      }
       conn.resumedThreads.add(job.threadId);
-      if (!threadId) await this.onProgress?.(job, { immediate: true });
+      if (!threadId || tierChanged) await this.onProgress?.(job, { immediate: true });
     }
 
     if (job.cancelRequested) return;
@@ -1087,6 +1145,7 @@ class CodexAppServerClient {
         input: [{ type: "text", text: prompt, text_elements: [] }],
         model: job.model,
         effort: job.reasoningEffort,
+        ...(requestedTier ? { serviceTier: requestedTier } : {}),
         cwd: job.cwd,
         approvalPolicy: "never",
         sandboxPolicy: buildSandboxPolicy(job),
@@ -1217,5 +1276,5 @@ export {
   parseAppxVersion, compareAppxVersions, isRegularFile, pickNewestCodexBinary,
   queryRegisteredWindowsAppCodex, scanWindowsAppsDirectoryCodex, findLatestWindowsAppCodex, resolveCodexLaunchSpec,
   killProcessTree, killProcessTreeSync, describeThreadItem, threadConfig, threadDeveloperInstructions, buildSandboxPolicy,
-  CodexAppServerClient, truncateDiffText, sliceTailSurrogateSafe,
+  parseListedModels, CodexAppServerClient, truncateDiffText, sliceTailSurrogateSafe,
 };

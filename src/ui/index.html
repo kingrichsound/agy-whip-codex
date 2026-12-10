@@ -480,6 +480,9 @@
       border-radius: var(--radius-md);
       background: var(--surface-subtle);
     }
+    #service-tier-seg {
+      grid-template-columns: repeat(auto-fit, minmax(68px, 1fr));
+    }
 
     .seg button {
       padding: 6px 8px;
@@ -632,6 +635,7 @@
     .badge.failed { background: var(--err-soft); color: var(--err); }
     .badge.aborted { background: var(--warn-soft); color: var(--warn); }
     .badge.whip { background: var(--warn-soft); color: var(--warn); }
+    .badge.speed { background: var(--review-soft); color: var(--review); font-family: var(--mono); }
     .badge.meta {
       background: var(--badge-meta-bg);
       color: var(--ink-2);
@@ -1028,6 +1032,14 @@
             <span class="field-hint">model_reasoning_effort</span>
           </div>
           <div class="seg" id="effort-seg"></div>
+        </div>
+
+        <div class="field">
+          <div class="field-label">
+            <span>速度档位</span>
+            <span class="field-hint">service_tier · 按模型动态适配</span>
+          </div>
+          <div class="seg" id="service-tier-seg" role="group" aria-label="速度档位"></div>
         </div>
 
         <div class="field">

@@ -25,6 +25,7 @@ const MAX_LINE_BYTES = 4 * 1024 * 1024;
 const DEFAULT_SETTINGS = {
   model: "gpt-6.2-sol",
   reasoningEffort: "high",
+  serviceTier: "",
   sandbox: "workspace-write",
   approvalPolicy: "never",
   maxWaitSeconds: 25,
@@ -34,14 +35,94 @@ const DEFAULT_SETTINGS = {
   revision: 0,
 };
 
+const DEFAULT_SPEED_TIERS = [
+  { id: "priority", name: "Fast", description: "2x speed, increased usage" },
+  { id: "ultrafast", name: "Ultrafast", description: "The fastest available responses for latency-sensitive work." },
+];
+
 const DEFAULT_MODEL_PRESETS = [
-  { id: "gpt-6.2-sol", displayName: "GPT-6.2-Sol", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"] },
-  { id: "gpt-6.2-astra", displayName: "GPT-6.2-Astra", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"] },
-  { id: "gpt-6.1-sol", displayName: "GPT-6.1-Sol", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"] },
-  { id: "gpt-5.6-sol", displayName: "GPT-5.6-Sol", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"] },
+  {
+    id: "gpt-6.2-sol",
+    displayName: "GPT-6.2-Sol",
+    efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+    serviceTiers: DEFAULT_SPEED_TIERS,
+  },
+  {
+    id: "gpt-6.2-astra",
+    displayName: "GPT-6.2-Astra",
+    efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+    serviceTiers: DEFAULT_SPEED_TIERS,
+  },
+  {
+    id: "gpt-6.1-sol",
+    displayName: "GPT-6.1-Sol",
+    efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+    serviceTiers: DEFAULT_SPEED_TIERS,
+  },
+  {
+    id: "gpt-5.6-sol",
+    displayName: "GPT-5.6-Sol",
+    efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+    serviceTiers: [{ id: "priority", name: "Fast", description: "1.5x speed, increased usage" }],
+  },
 ];
 
 const EFFORT_SCHEMA = z.string().trim().regex(/^[a-z0-9_-]{1,32}$/);
+const SERVICE_TIER_SLUG_RE = /^[a-z0-9_-]{1,32}$/;
+const SERVICE_TIER_SCHEMA = z.string().trim().toLowerCase().regex(SERVICE_TIER_SLUG_RE);
+const SERVICE_TIER_INPUT_SCHEMA = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .refine((value) => value === "" || SERVICE_TIER_SLUG_RE.test(value), "Invalid service_tier");
+const MODEL_SERVICE_TIER_SCHEMA = z.object({
+  id: SERVICE_TIER_SCHEMA,
+  name: z.string().trim().min(1).max(64),
+  description: z.string().trim().max(240).optional().default(""),
+});
+
+function normalizeServiceTier(value) {
+  if (typeof value !== "string") return "";
+  const cleaned = value.trim().toLowerCase();
+  if (!cleaned || cleaned === "auto" || cleaned === "inherit") return "";
+  return SERVICE_TIER_SLUG_RE.test(cleaned) ? cleaned : "";
+}
+
+function canonicalServiceTierAlias(tier) {
+  return tier === "fast" ? "priority" : tier;
+}
+
+function isSameServiceTier(a, b) {
+  const normA = normalizeServiceTier(a);
+  const normB = normalizeServiceTier(b);
+  if (!normA || !normB) return normA === normB;
+  return canonicalServiceTierAlias(normA) === canonicalServiceTierAlias(normB);
+}
+
+function resolveModelServiceTier(value, modelPreset) {
+  const tier = normalizeServiceTier(value);
+  if (!tier || tier === "default") return tier;
+  const tiers = modelPreset?.serviceTiers;
+  if (Array.isArray(tiers)) {
+    const exact = tiers.find((item) => item.id === tier);
+    if (exact) return exact.id;
+    const alias = tiers.find((item) => isSameServiceTier(item.id, tier));
+    if (alias) return alias.id;
+  }
+  return tier;
+}
+
+function formatServiceTierLabel(tier, modelPreset) {
+  const norm = normalizeServiceTier(tier);
+  if (!norm) return "跟随配置";
+  if (norm === "default") return "标准";
+  const matched = modelPreset?.serviceTiers?.find((item) => item.id === norm || isSameServiceTier(item.id, norm));
+  if (matched?.name) return matched.name;
+  if (norm === "priority" || norm === "fast") return "Fast";
+  if (norm === "ultrafast") return "Ultrafast";
+  if (norm === "flex") return "Flex";
+  return norm;
+}
 const REQUIRED_SESSION_ID = z.string().refine((value) => Boolean(value.trim()), "session_id is required");
 const SESSION_ID_SCHEMA = REQUIRED_SESSION_ID.optional();
 const AGENT_NAME = z.string().trim().min(1).max(64).regex(/^[^\u0000-\u001f\u007f]+$/);
@@ -112,6 +193,7 @@ function sanitizeSettings(raw) {
   return {
     model,
     reasoningEffort: effortRes.success ? effortRes.data : DEFAULT_SETTINGS.reasoningEffort,
+    serviceTier: normalizeServiceTier(obj.serviceTier),
     sandbox: sandboxRes.success ? sandboxRes.data : DEFAULT_SETTINGS.sandbox,
     approvalPolicy: "never", // Only non-interactive mode supported until approval UI exists
     maxWaitSeconds: maxWait,
@@ -230,6 +312,10 @@ function sanitizeJob(raw) {
     whipCount: typeof raw.whipCount === "number" && raw.whipCount >= 0 ? raw.whipCount : 0,
     model: typeof raw.model === "string" ? raw.model : DEFAULT_SETTINGS.model,
     reasoningEffort: typeof raw.reasoningEffort === "string" ? raw.reasoningEffort : DEFAULT_SETTINGS.reasoningEffort,
+    ...(normalizeServiceTier(raw.serviceTier) ? { serviceTier: normalizeServiceTier(raw.serviceTier) } : {}),
+    ...(normalizeServiceTier(raw.resolvedServiceTier)
+      ? { resolvedServiceTier: normalizeServiceTier(raw.resolvedServiceTier) }
+      : {}),
     sandbox: Object.hasOwn(SANDBOX_RANK, raw.sandbox) ? raw.sandbox : "workspace-write",
     startedAt: typeof raw.startedAt === "string" ? raw.startedAt : new Date().toISOString(),
     updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : new Date().toISOString(),
@@ -400,6 +486,8 @@ function summarizeJob(j, includeProgress = true) {
     whipCount: j.whipCount,
     model: j.model,
     reasoningEffort: j.reasoningEffort,
+    ...(j.serviceTier ? { serviceTier: j.serviceTier } : {}),
+    ...(j.resolvedServiceTier ? { resolvedServiceTier: j.resolvedServiceTier } : {}),
     sandbox: j.sandbox,
     startedAt: j.startedAt,
     updatedAt: j.updatedAt,
@@ -513,6 +601,8 @@ const MODEL_PRESET_SCHEMA = z.object({
   id: z.string().trim().min(1),
   displayName: z.string().trim().min(1),
   efforts: z.array(EFFORT_SCHEMA),
+  serviceTiers: z.array(MODEL_SERVICE_TIER_SCHEMA).optional(),
+  defaultServiceTier: SERVICE_TIER_SCHEMA.nullable().optional(),
 });
 const MODEL_CATALOG_SCHEMA = z.array(MODEL_PRESET_SCHEMA).min(1);
 const MODEL_SOURCE_KEY_SCHEMA = z.string().trim().min(1);
@@ -972,8 +1062,9 @@ export {
   MAX_STORED_TURN_RESPONSE_CHARS, MAX_LATEST_RESPONSE_CHARS, MAX_SNAPSHOT_RESPONSES_BYTES, MAX_STORED_RESPONSE_CHARS,
   MAX_MODEL_RESPONSE_CHARS, MAX_DIFF_CHARS, DIFF_TRUNCATION_MARKER, HISTORY_RESPONSE_TRUNCATION,
   LATEST_RESPONSE_TRUNCATION, SNAPSHOT_RESPONSE_TRUNCATION, MAX_LINE_BYTES, DEFAULT_SETTINGS, DEFAULT_MODEL_PRESETS,
-  EFFORT_SCHEMA, REQUIRED_SESSION_ID, SESSION_ID_SCHEMA, AGENT_NAME, SANDBOX_ENUM, VALID_STATUSES, SANDBOX_RANK,
-  LAUNCH_CLAIM_DEADLINE_MS, RUNNER_HEARTBEAT_STALE_MS,
+  EFFORT_SCHEMA, SERVICE_TIER_SCHEMA, SERVICE_TIER_INPUT_SCHEMA, REQUIRED_SESSION_ID, SESSION_ID_SCHEMA, AGENT_NAME,
+  SANDBOX_ENUM, VALID_STATUSES, SANDBOX_RANK, LAUNCH_CLAIM_DEADLINE_MS, RUNNER_HEARTBEAT_STALE_MS,
+  normalizeServiceTier, isSameServiceTier, resolveModelServiceTier, formatServiceTierLabel,
   defaultAgentName, sliceResponseText, sliceTailSurrogateSafe, truncateDiffText, truncateResponseText, archiveResponseText,
   sanitizeSettings, sanitizeJob, isPidAlive, ownerPid, saveJson, loadJson, loadJsonStrict, withFileLock, addJobEvent,
   buildTurnResponse, finishJobRecord, snapshotResponses, summarizeJob, signalName, createJobStore,

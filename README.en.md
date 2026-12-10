@@ -52,6 +52,7 @@ A lightweight native **Google Antigravity** plugin for **Antigravity + OpenAI Co
 
 - **Reload-Proof Detached Runner**: Each turn runs in a double-forked worker (`scripts/job-runner.mjs`) that survives MCP reloads, with zero idle background daemons.
 - **Remaining Quota & Silent Updates**: Subtle top strip reads native 5h / weekly remaining quota (gracefully degrades for API-key accounts) and checks GitHub Releases via strict SemVer 2.0.0.
+- **Per-Model Speed Tiers (`Fast` / `Ultrafast`)**: Discovers each model's supported `service_tier` dynamically (follow `~/.codex/config.toml`, Standard, `Fast`, or `Ultrafast`), with sidebar defaults and one-off overrides on `codex_dispatch` / `codex_whip`.
 - **Workspace Indicator & Colored Diff**: Shows sandbox + directory/worktree state side by side, click-to-copy full path, and clickable file pills that open directly in Antigravity.
 - **Multi-Turn Markdown & One-Click Whip**: Shared `Raw / MD` toggle (`marked` + `DOMPurify`), last 20 turns of replies and prompts, plus same-thread rework feedback.
 - **Parallel Worktrees & Blackboard**: Run multiple Codex roles concurrently in isolated detached Git worktrees with a `session_id`-scoped blackboard and `fs.watch` wakeup.
@@ -103,7 +104,7 @@ Call Codex naturally whenever needed (or use `/codex-overseer`):
 
 - "Have Codex implement X, then inspect the git diff and run tests yourself."
 - "Dispatch Codex in read-only mode to review these changes for bugs and race conditions."
-- "Use `xhigh` effort with Codex to trace this concurrency bug."
+- "Use `xhigh` effort (or `ultrafast` mode) with Codex to trace this concurrency bug."
 - "Pin the API contract on the board and run two Codex workers in separate worktrees."
 
 > **Note**: Manually reopening the side pane via `+` does not forward the active conversation ID. Pick a session from the top selector, or dispatch a job to bind automatically.

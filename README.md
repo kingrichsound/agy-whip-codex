@@ -52,6 +52,7 @@
 
 - **抗热重载独立 Runner**：每轮任务由 Double-Fork 独立进程执行，触发宿主重载不误杀在途任务，平时 0 常驻守护进程。
 - **剩余额度 & 静默更新**：顶栏下方微条原生读取 5h / 周剩余额度（API Key 自动静默降级）；按严格 SemVer 静默检查 GitHub 新版。
+- **速度档位动态适配**：支持按所选模型自动拉取可用 `service_tier`（跟随配置 / 标准 / `Fast` / `Ultrafast`），侧边栏可设默认值，单次派活与抽鞭子也可临时覆写。
 - **工作区指示器 & 彩色 Diff**：卡片并排展示沙箱权限与工作区/Worktree 状态，详情一键复制路径；Diff 文件胶囊点击直开 Antigravity。
 - **多轮 Markdown & 一键抽鞭子**：共享 `原文 / MD` 切换（`marked` + `DOMPurify`），保留最近 20 轮回复与派活指令，可顺着原线程打回返工。
 - **并行 Worktree & 协作黑板**：支持多角色 detached Git worktree 并行施工、会话隔离黑板置顶契约与 `fs.watch` 事件唤醒。
@@ -103,7 +104,7 @@ git clone https://github.com/kingrichsound/agy-whip-codex.git "$p" && cd "$p" &&
 
 - 「让 codex 实现 xxx，完成后你审一下 git diff 并跑测试验收」
 - 「让 codex 只读 review 一下刚才的改动，找潜在 bug 和并发边界」
-- 「用 `xhigh` 强度让 codex 排查这个问题」
+- 「用 `xhigh` 强度（或 `ultrafast` 档位）让 codex 排查这个问题」
 - 「开 worktree 并行派两个 codex 做前后端，先在黑板置顶接口契约」
 
 > **小提示**：手动点 `+` 重开侧边栏时 Antigravity 不会自动透传会话 ID，通过顶部会话下拉框点选或派发一次任务即可自动绑定。

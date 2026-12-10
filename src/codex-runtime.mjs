@@ -603,6 +603,153 @@ function encodeRpcServiceTier(tier) {
   return tier === "default" ? null : tier;
 }
 
+function readRpcServiceTier(result) {
+  if (result == null || !(Object.hasOwn(result, "serviceTier") || Object.hasOwn(result, "service_tier"))) {
+    return "";
+  }
+  const tier = result.serviceTier ?? result.service_tier;
+  return tier == null || (typeof tier === "string" && !tier.trim()) ? "default" : normalizeServiceTier(tier);
+}
+
+function stripTomlComment(line) {
+  let quote = null;
+  let escaped = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote === '"') {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') quote = null;
+    } else if (quote === "'") {
+      if (ch === "'") quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "#") {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function parseTomlStringValue(raw) {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      return typeof parsed === "string" ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  if (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2) {
+    return trimmed.slice(1, -1);
+  }
+  return null;
+}
+
+function parseTomlSectionKey(headerBody) {
+  const parts = [];
+  let i = 0;
+  const s = headerBody.trim();
+  while (i < s.length) {
+    while (i < s.length && /\s/.test(s[i])) i++;
+    if (i >= s.length) break;
+    if (s[i] === '"' || s[i] === "'") {
+      const q = s[i++];
+      let token = "";
+      let escaped = false;
+      let closed = false;
+      while (i < s.length) {
+        const ch = s[i++];
+        if (q === '"' && escaped) {
+          token += ch;
+          escaped = false;
+        } else if (q === '"' && ch === "\\") {
+          escaped = true;
+        } else if (ch === q) {
+          closed = true;
+          break;
+        } else {
+          token += ch;
+        }
+      }
+      if (!closed) return null;
+      parts.push(token);
+    } else {
+      const start = i;
+      while (i < s.length && s[i] !== "." && !/\s/.test(s[i])) i++;
+      if (i === start) return null;
+      parts.push(s.slice(start, i));
+    }
+    while (i < s.length && /\s/.test(s[i])) i++;
+    if (i < s.length) {
+      if (s[i] !== ".") return null;
+      i++;
+    }
+  }
+  return parts;
+}
+
+function parseTomlConfigServiceTier(text) {
+  let section = [];
+  let topTier;
+  let activeProfile = "";
+  const profileTiers = new Map();
+  for (const rawLine of String(text ?? "").split(/\r?\n/)) {
+    const line = stripTomlComment(rawLine).trim();
+    if (!line) continue;
+    if (line.startsWith("[")) {
+      if (line.startsWith("[[") && line.endsWith("]]")) {
+        section = parseTomlSectionKey(line.slice(2, -2)) ?? ["__invalid__"];
+      } else if (line.endsWith("]")) {
+        section = parseTomlSectionKey(line.slice(1, -1)) ?? ["__invalid__"];
+      }
+      continue;
+    }
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    const value = parseTomlStringValue(line.slice(eq + 1));
+    if (value === null) continue;
+    if (section.length === 0) {
+      if (key === "service_tier") topTier = value;
+      else if (key === "profile") activeProfile = value.trim();
+    } else if (section.length === 2 && section[0] === "profiles" && key === "service_tier") {
+      profileTiers.set(section[1], value);
+    }
+  }
+  const effective = activeProfile && profileTiers.has(activeProfile) ? profileTiers.get(activeProfile) : topTier;
+  return normalizeServiceTier(effective);
+}
+
+let localConfigServiceTierCache = null;
+
+function readLocalConfigServiceTier({ codexHome, env = process.env } = {}) {
+  const baseDir = codexHome || (typeof env.CODEX_HOME === "string" && env.CODEX_HOME.trim()) || path.join(os.homedir(), ".codex");
+  const configPath = path.join(baseDir, "config.toml");
+  try {
+    const stat = fs.statSync(configPath);
+    if (!stat.isFile() || stat.size > 1024 * 1024) return null;
+    if (
+      localConfigServiceTierCache &&
+      localConfigServiceTierCache.configPath === configPath &&
+      localConfigServiceTierCache.mtimeMs === stat.mtimeMs &&
+      localConfigServiceTierCache.size === stat.size
+    ) {
+      return localConfigServiceTierCache.tier;
+    }
+    const tier = parseTomlConfigServiceTier(fs.readFileSync(configPath, "utf8"));
+    localConfigServiceTierCache = { configPath, mtimeMs: stat.mtimeMs, size: stat.size, tier };
+    return tier;
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      localConfigServiceTierCache = null;
+      return "";
+    }
+    return null;
+  }
+}
+
 class CodexAppServerClient {
   constructor({
     version = "0.0.0", pluginRoot = DEFAULT_PLUGIN_ROOT, dataDir,
@@ -1100,12 +1247,30 @@ class CodexAppServerClient {
     try {
       const res = await this.sendRequestOn(conn, "config/read", cwd ? { cwd } : {}, 5_000);
       const cfg = res?.config;
-      if (!cfg || typeof cfg !== "object") return "";
-      const rawTier = cfg.service_tier ?? cfg.serviceTier;
-      return normalizeServiceTier(rawTier) || "default";
+      if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) return undefined;
+      // An empty tier means config loaded without an explicit speed selection.
+      return normalizeServiceTier(Object.hasOwn(cfg, "service_tier") ? cfg.service_tier : cfg.serviceTier);
     } catch {
-      return "";
+      return undefined;
     }
+  }
+
+  recordResolvedServiceTier(conn, job, requestedTier, resolvedTier) {
+    const previousTier = job.resolvedServiceTier;
+    if (resolvedTier) {
+      job.resolvedServiceTier = resolvedTier;
+      if (requestedTier && !isSameServiceTier(requestedTier, resolvedTier)) {
+        this.emitEvent(
+          conn,
+          job,
+          "tier",
+          `请求的 ${formatServiceTierLabel(requestedTier)} 未生效，Codex 实际使用 ${formatServiceTierLabel(resolvedTier)} (${resolvedTier})`
+        );
+      }
+    } else {
+      delete job.resolvedServiceTier;
+    }
+    return job.resolvedServiceTier !== previousTier;
   }
 
   async executeTurn(job, prompt, turnOptions = {}) {
@@ -1115,23 +1280,31 @@ class CodexAppServerClient {
     await this.applySandboxCeiling(job);
     if (job.cancelRequested) return;
 
+    const hasTurnOverride = turnOptions.hasTurnServiceTierOverride ?? (job.turnServiceTier !== undefined);
     const explicitRequestedTier =
       turnOptions.serviceTierMode === "inherit"
         ? ""
         : normalizeServiceTier(
             turnOptions.serviceTier !== undefined
               ? turnOptions.serviceTier
-              : (job.turnServiceTier !== undefined ? job.turnServiceTier : job.serviceTier)
+              : (hasTurnOverride ? job.turnServiceTier : job.serviceTier)
           );
-    const tierMode = turnOptions.serviceTierMode ?? (explicitRequestedTier ? "override" : "inherit");
-    let rpcTier = tierMode === "override" ? explicitRequestedTier : "";
-    if (tierMode === "inherit" && job.threadId) {
-      rpcTier = await this.readEffectiveConfigServiceTier(conn, job.cwd);
+    const explicitBaselineTier = hasTurnOverride ? normalizeServiceTier(job.serviceTier) : explicitRequestedTier;
+    let baselineTier = explicitBaselineTier;
+    let turnOnlyTier = hasTurnOverride ? explicitRequestedTier : "";
+    if (job.threadId && (!baselineTier || (hasTurnOverride && !turnOnlyTier))) {
+      const configTier = await this.readEffectiveConfigServiceTier(conn, job.cwd);
       if (job.cancelRequested) return;
+      if (!baselineTier) {
+        baselineTier = configTier ?? "";
+      } else if (configTier !== undefined) {
+        // A one-off auto/inherit uses standard speed when config has no tier.
+        turnOnlyTier = configTier || "default";
+      }
     }
 
     let returnedTier = "";
-    const threadRpcTier = encodeRpcServiceTier(rpcTier);
+    const threadRpcTier = encodeRpcServiceTier(baselineTier);
     if (!conn.resumedThreads.has(job.threadId)) {
       const threadId = job.threadId;
       const params = {
@@ -1149,29 +1322,10 @@ class CodexAppServerClient {
         if (!result?.thread?.id) throw new Error("codex app-server 未返回 thread.id");
         job.threadId = result.thread.id;
       }
-      const hasReturnedTier =
-        result != null && (Object.hasOwn(result, "serviceTier") || Object.hasOwn(result, "service_tier"));
-      const rawReturnedTier = result?.serviceTier ?? result?.service_tier;
-      returnedTier = hasReturnedTier
-        ? (rawReturnedTier == null || (typeof rawReturnedTier === "string" && !rawReturnedTier.trim())
-            ? "default"
-            : normalizeServiceTier(rawReturnedTier))
-        : "";
-      const prevResolvedTier = job.resolvedServiceTier;
-      if (returnedTier) {
-        job.resolvedServiceTier = returnedTier;
-        if (explicitRequestedTier && !isSameServiceTier(explicitRequestedTier, returnedTier)) {
-          this.emitEvent(
-            conn,
-            job,
-            "tier",
-            `请求的 ${formatServiceTierLabel(explicitRequestedTier)} 未生效，Codex 实际使用 ${formatServiceTierLabel(returnedTier)} (${returnedTier})`
-          );
-        }
-      } else if (prevResolvedTier !== undefined) {
-        delete job.resolvedServiceTier;
-      }
-      const tierChanged = job.resolvedServiceTier !== prevResolvedTier;
+      returnedTier = readRpcServiceTier(result);
+      const tierChanged = this.recordResolvedServiceTier(
+        conn, job, explicitBaselineTier, turnOnlyTier ? "" : returnedTier
+      );
       conn.resumedThreads.add(job.threadId);
       if (!threadId || tierChanged) await this.onProgress?.(job, { immediate: true });
     }
@@ -1180,7 +1334,7 @@ class CodexAppServerClient {
     await this.applySandboxCeiling(job);
     if (job.cancelRequested) return;
 
-    const turnRpcTier = encodeRpcServiceTier(returnedTier && rpcTier ? returnedTier : rpcTier);
+    const turnRpcTier = encodeRpcServiceTier(baselineTier && (returnedTier || baselineTier));
     job._turnStreamText = "";
     job._finalAgentMessages = "";
     job._turnError = undefined;
@@ -1193,12 +1347,18 @@ class CodexAppServerClient {
         model: job.model,
         effort: job.reasoningEffort,
         ...(turnRpcTier !== undefined ? { serviceTier: turnRpcTier } : {}),
+        ...(turnOnlyTier ? { serviceTierForTurn: canonicalServiceTierAlias(turnOnlyTier) } : {}),
         cwd: job.cwd,
         approvalPolicy: "never",
         sandboxPolicy: buildSandboxPolicy(job),
       }, 30_000, (result) => {
         const turnId = result?.turn?.id;
         if (!turnId) throw new Error("codex app-server 未返回 turn.id");
+        if (turnOnlyTier) {
+          // The thread reply describes the baseline. A scoped turn may omit its resolved tier.
+          const resolvedTier = readRpcServiceTier(result.turn) || readRpcServiceTier(result);
+          this.recordResolvedServiceTier(conn, job, turnOnlyTier, resolvedTier);
+        }
         job.activeTurnId = turnId;
         const key = JSON.stringify([job.threadId, turnId]);
         const promise = new Promise((resolve) => {
@@ -1323,5 +1483,5 @@ export {
   parseAppxVersion, compareAppxVersions, isRegularFile, pickNewestCodexBinary,
   queryRegisteredWindowsAppCodex, scanWindowsAppsDirectoryCodex, findLatestWindowsAppCodex, resolveCodexLaunchSpec,
   killProcessTree, killProcessTreeSync, describeThreadItem, threadConfig, threadDeveloperInstructions, buildSandboxPolicy,
-  parseListedModels, CodexAppServerClient, truncateDiffText, sliceTailSurrogateSafe,
+  parseListedModels, parseTomlConfigServiceTier, readLocalConfigServiceTier, CodexAppServerClient, truncateDiffText, sliceTailSurrogateSafe,
 };

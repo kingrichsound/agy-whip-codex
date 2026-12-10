@@ -378,6 +378,7 @@
     }
 
     .section-title {
+      flex-shrink: 0;
       font-size: 12.5px;
       font-weight: 600;
       letter-spacing: 0.01em;
@@ -385,6 +386,11 @@
     }
 
     .section-meta {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      text-align: right;
       font-size: 11.5px;
       color: var(--ink-3);
       font-family: var(--mono);
@@ -409,12 +415,21 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 8px;
       font-size: 11.5px;
       font-weight: 500;
       color: var(--ink-2);
     }
+    .field-label > :first-child {
+      flex-shrink: 0;
+    }
 
     .field-hint {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      text-align: right;
       font-size: 11px;
       color: var(--ink-3);
       font-weight: 400;
@@ -482,6 +497,11 @@
     }
     #service-tier-seg {
       grid-template-columns: repeat(auto-fit, minmax(68px, 1fr));
+    }
+    #service-tier-seg button {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
 
     .seg button {
@@ -1037,7 +1057,7 @@
         <div class="field">
           <div class="field-label">
             <span>速度档位</span>
-            <span class="field-hint">service_tier · 按模型动态适配</span>
+            <span class="field-hint" id="service-tier-hint">service_tier · 按模型动态适配</span>
           </div>
           <div class="seg" id="service-tier-seg" role="group" aria-label="速度档位"></div>
         </div>

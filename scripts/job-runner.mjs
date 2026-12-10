@@ -296,6 +296,7 @@ async function run({ dataDir, jobId, whipCount, launchNonce }) {
       const turnTier = normalizeServiceTier(input.serviceTier);
       turnOptions.serviceTierMode = input.serviceTierMode;
       turnOptions.serviceTier = input.serviceTierMode === "override" ? turnTier : "";
+      turnOptions.hasTurnServiceTierOverride = input.isWhip && input.hasTurnServiceTierOverride;
       if (input.isWhip) {
         if (input.hasTurnServiceTierOverride) liveJob.turnServiceTier = turnOptions.serviceTier;
         else delete liveJob.turnServiceTier;

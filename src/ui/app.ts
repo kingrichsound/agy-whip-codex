@@ -149,6 +149,7 @@ interface UpdateView {
 
 interface Snapshot {
   version?: string;
+  configServiceTier?: string | null;
   quota?: {
     status: "unknown" | "available" | "stale" | "unsupported";
     primary?: QuotaWindow | null;
@@ -269,6 +270,7 @@ let boardMutation: symbol | null = null;
 const whipDraftByJob = new Map<string, string>();
 const buttonMarkup = new WeakMap<HTMLElement, string>();
 
+let configServiceTier: string | null = null;
 let modelPresets: ModelPreset[] = [
   { id: "gpt-6.2-sol", displayName: "GPT-6.2-Sol", efforts: DEFAULT_EFFORTS, serviceTiers: FALLBACK_SERVICE_TIERS },
   { id: "gpt-6.2-astra", displayName: "GPT-6.2-Astra", efforts: DEFAULT_EFFORTS, serviceTiers: FALLBACK_SERVICE_TIERS },
@@ -318,6 +320,7 @@ const el = {
   inputModel: document.getElementById("input-model") as HTMLInputElement,
   modelChips: document.getElementById("model-chips")!,
   effortSeg: document.getElementById("effort-seg")!,
+  serviceTierHint: document.getElementById("service-tier-hint")!,
   serviceTierSeg: document.getElementById("service-tier-seg")!,
   sandboxSeg: document.getElementById("sandbox-seg")!,
   btnSaveSettings: document.getElementById("btn-save-settings") as HTMLButtonElement,
@@ -513,12 +516,43 @@ function renderModelChips() {
   });
 }
 
+function resolvedConfigServiceTierLabel(modelId: string): string | null {
+  if (configServiceTier === null) return null;
+  return configServiceTier ? serviceTierLabel(configServiceTier, modelId) : "标准";
+}
+
+function followConfigTierOption(modelId: string): ModelServiceTier {
+  const label = resolvedConfigServiceTierLabel(modelId);
+  if (label) {
+    return {
+      id: "",
+      name: "跟随配置",
+      description: `继承 config.toml（当前：${label}）`,
+    };
+  }
+  return { id: "", name: "跟随配置", description: "继承 config.toml" };
+}
+
+function syncServiceTierHint(modelId: string) {
+  const label = resolvedConfigServiceTierLabel(modelId);
+  if (label) {
+    el.serviceTierHint.textContent = `config.toml: ${label}`;
+    el.serviceTierHint.title = configServiceTier
+      ? `~/.codex/config.toml · service_tier=${configServiceTier}`
+      : "~/.codex/config.toml（未显式设置，按标准运行）";
+    return;
+  }
+  el.serviceTierHint.textContent = "service_tier · 按模型动态适配";
+  el.serviceTierHint.title = "";
+}
+
 function renderServiceTierButtons() {
   const currentTier = canonicalizeDraftServiceTier(draftSettings.serviceTier, draftSettings.model);
+  syncServiceTierHint(draftSettings.model);
   const modelTiers = getModelServiceTiers(draftSettings.model);
   const options: ModelServiceTier[] = [
-    { id: "", name: "跟随配置", description: "不覆盖，继承 ~/.codex/config.toml 的 service_tier" },
-    { id: "default", name: "标准", description: "显式使用标准服务等级 (service_tier=default)" },
+    followConfigTierOption(draftSettings.model),
+    { id: "default", name: "标准", description: "1x speed, standard usage" },
   ];
   for (const tier of modelTiers) {
     const norm = normalizeServiceTier(tier.id);
@@ -551,7 +585,9 @@ function renderServiceTierButtons() {
       btn = document.createElement("button");
       btn.type = "button";
       btn.addEventListener("click", () => {
-        draftSettings.serviceTier = btn.dataset.serviceTier ?? "";
+        const nextTier = btn.dataset.serviceTier ?? "";
+        if (isSameServiceTier(nextTier, draftSettings.serviceTier)) return;
+        draftSettings.serviceTier = nextTier;
         settingsRevision += 1;
         syncSettingsUi();
       });
@@ -584,8 +620,15 @@ function syncSettingsUi() {
     el.inputModel.value = draftSettings.model;
   }
   const currentTier = normalizeServiceTier(draftSettings.serviceTier);
-  const tierSuffix = currentTier ? ` · ${serviceTierLabel(currentTier, draftSettings.model)}` : "";
-  el.settingsSummary.textContent = `${draftSettings.model} · ${draftSettings.reasoningEffort}${tierSuffix}`;
+  const configLabel = resolvedConfigServiceTierLabel(draftSettings.model);
+  const tierSuffix = currentTier
+    ? ` · ${serviceTierLabel(currentTier, draftSettings.model)}`
+    : configLabel
+      ? ` · 跟随(${configLabel})`
+      : "";
+  const summaryText = `${draftSettings.model} · ${draftSettings.reasoningEffort}${tierSuffix}`;
+  el.settingsSummary.textContent = summaryText;
+  el.settingsSummary.title = summaryText;
   renderModelChips();
   renderEffortButtons();
   renderServiceTierButtons();
@@ -920,6 +963,7 @@ function renderSnapshot(snap: Snapshot) {
   if (Array.isArray(snap.models) && snap.models.length > 0) {
     modelPresets = snap.models;
   }
+  configServiceTier = snap.configServiceTier === undefined ? null : snap.configServiceTier;
 
   el.engineDot.className = "dot";
   if (snap.engine.runningJobs > 0) {
@@ -1042,7 +1086,11 @@ function renderSnapshot(snap: Snapshot) {
   const detailStatus = safeStatus(detail.status);
   el.detailCard.style.display = "flex";
   el.detailTitle.textContent = detail.title;
-  el.detailMeta.textContent = `${detail.agentName} · ${statusLabel(detailStatus)} · ${fmtDuration(detail.startedAt, detail.finishedAt)}`;
+  const detailRawTier =
+    detail.resolvedServiceTier || (detail.turnServiceTier !== undefined ? detail.turnServiceTier : detail.serviceTier);
+  const detailTier = normalizeServiceTier(detailRawTier);
+  const detailTierPart = detailTier && detailTier !== "default" ? ` · ${serviceTierLabel(detailTier, detail.model)}` : "";
+  el.detailMeta.textContent = `${detail.agentName} · ${statusLabel(detailStatus)}${detailTierPart} · ${fmtDuration(detail.startedAt, detail.finishedAt)}`;
   el.detailThread.textContent = detail.threadId ? detail.threadId.slice(0, 14) : detail.jobId;
   renderDetailWorkspace(detail.workspace, switchedJob);
 

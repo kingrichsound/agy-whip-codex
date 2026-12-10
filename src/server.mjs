@@ -21,7 +21,7 @@ import {
   finishJobRecord, formatServiceTierLabel, isPidAlive, ownerPid, resolveModelServiceTier, sliceResponseText,
   snapshotResponses, summarizeJob,
 } from "./job-store.mjs";
-import { CodexAppServerClient, collectGitInfo, worktreeGit } from "./codex-runtime.mjs";
+import { CodexAppServerClient, collectGitInfo, readLocalConfigServiceTier, worktreeGit } from "./codex-runtime.mjs";
 import { buildQuotaView, normalizeRateLimitsPayload } from "./rate-limits.mjs";
 import { createUpdateChecker, parseGithubRepoSlug } from "./update-check.mjs";
 import { formatJobWorkspace } from "./workspace.mjs";
@@ -410,6 +410,7 @@ async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId,
     version: VERSION,
     quota: buildQuotaView(store.loadRateLimits(), Date.now()),
     update: updateChecker.getUpdateView({ dismissedVersion: settings.dismissedUpdateVersion }),
+    configServiceTier: readLocalConfigServiceTier(),
     engine: engineSnapshot(allJobs),
     activeSessionId: sessionId,
     scope: effectiveScope,
@@ -553,9 +554,13 @@ server.registerTool(
       }
     }
     const snap = buildCompactSnapshot(args.job_id, sid);
+    const activeModelPreset = snap.models.find((m) => m.id === snap.settings.model);
+    const configTier = snap.settings.serviceTier ? null : readLocalConfigServiceTier();
     const tierPart = snap.settings.serviceTier
-      ? `, ${formatServiceTierLabel(snap.settings.serviceTier, snap.models.find((m) => m.id === snap.settings.model))}`
-      : "";
+      ? `, ${formatServiceTierLabel(snap.settings.serviceTier, activeModelPreset)}`
+      : configTier !== null
+        ? `, 跟随配置(${configTier ? formatServiceTierLabel(configTier, activeModelPreset) : "标准"})`
+        : "";
     const dragonSummary = args.dragon_speak_level !== undefined ? ` | 龙语: ${snap.settings.dragonSpeakLevel}` : "";
     const summary = `Codex 监工面板已刷新 | 默认配置: ${snap.settings.model} (${snap.settings.reasoningEffort}${tierPart}, ${snap.settings.sandbox}) | 引擎状态: ${snap.engine.state} | 本会话任务: ${snap.counts.session} / 全部: ${snap.counts.all} (施工中: ${snap.engine.runningJobs})${dragonSummary}`;
     return {

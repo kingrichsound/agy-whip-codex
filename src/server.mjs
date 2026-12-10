@@ -17,8 +17,9 @@ import {
 import {
   AGENT_NAME, DEFAULT_SETTINGS, EFFORT_SCHEMA, SERVICE_TIER_INPUT_SCHEMA, LAUNCH_CLAIM_DEADLINE_MS, MAX_MODEL_RESPONSE_CHARS,
   MAX_PROMPTS_PER_JOB, MAX_STORED_PROMPT_CHARS, REQUIRED_SESSION_ID, SANDBOX_ENUM, SESSION_ID_SCHEMA,
-  addJobEvent, archiveResponseText, buildTurnResponse, createJobStore, defaultAgentName, finishJobRecord,
-  formatServiceTierLabel, isPidAlive, ownerPid, resolveModelServiceTier, sliceResponseText, snapshotResponses, summarizeJob,
+  addJobEvent, archiveResponseText, buildTurnResponse, createJobStore, defaultAgentName, effectiveJobServiceTier,
+  finishJobRecord, formatServiceTierLabel, isPidAlive, ownerPid, resolveModelServiceTier, sliceResponseText,
+  snapshotResponses, summarizeJob,
 } from "./job-store.mjs";
 import { CodexAppServerClient, collectGitInfo, worktreeGit } from "./codex-runtime.mjs";
 import { buildQuotaView, normalizeRateLimitsPayload } from "./rate-limits.mjs";
@@ -455,7 +456,7 @@ function quoteWaitArg(value) {
 }
 
 function formatJobReplyForModel(job, extraNote = "") {
-  const effectiveTier = job.resolvedServiceTier || job.serviceTier;
+  const effectiveTier = effectiveJobServiceTier(job);
   const lines = [
     `job_id: ${job.jobId}`,
     `agent_name: ${job.agentName}`,
@@ -663,6 +664,10 @@ server.registerTool(
     store.writeTurnInput(jobId, 0, launchNonce, {
       version: 1, jobId, whipCount: 0, launchNonce, prompt: args.prompt,
       worktree: Boolean(args.worktree), isWhip: false,
+      baseServiceTier: effectiveServiceTier,
+      serviceTier: effectiveServiceTier,
+      serviceTierMode: effectiveServiceTier ? "override" : "inherit",
+      hasTurnServiceTierOverride: false,
     });
     try {
       store.updateJobs((jobs) => {
@@ -699,7 +704,7 @@ server.registerTool(
       model: z.string().optional().describe("Optional model override for this rework turn."),
       reasoning_effort: EFFORT_SCHEMA.optional().describe("Optional effort override for this rework turn."),
       service_tier: SERVICE_TIER_INPUT_SCHEMA.optional().describe(
-        "Optional speed tier override for this rework turn (e.g. default, fast, priority, ultrafast, or auto/inherit)."
+        "Optional one-off speed tier override for this rework turn only (e.g. default, fast, priority, ultrafast, or auto/inherit to follow ~/.codex/config.toml). Does not change the job's baseline tier for later turns."
       ),
       wait_seconds: z.number().min(0).max(50).optional().describe("Max seconds to wait synchronously (default 25)."),
     },
@@ -737,23 +742,22 @@ server.registerTool(
         const policy = store.enforceSandbox(target.sandbox);
         target.sandbox = policy.sandbox;
         downgraded = policy.downgraded;
-        if (args.model) target.model = args.model.trim();
+        if (args.model?.trim()) target.model = args.model.trim();
         if (args.reasoning_effort) target.reasoningEffort = args.reasoning_effort;
-        if (args.service_tier !== undefined) {
-          const modelPreset = store.loadCachedModels().find((m) => m.id === target.model);
-          const nextTier = resolveModelServiceTier(args.service_tier, modelPreset);
-          if (nextTier) target.serviceTier = nextTier;
-          else delete target.serviceTier;
-          delete target.resolvedServiceTier;
-        } else if (args.model) {
-          if (target.serviceTier) {
-            const modelPreset = store.loadCachedModels().find((m) => m.id === target.model);
-            const nextTier = resolveModelServiceTier(target.serviceTier, modelPreset);
-            if (nextTier) target.serviceTier = nextTier;
-            else delete target.serviceTier;
-          }
-          delete target.resolvedServiceTier;
+        const modelPreset = store.loadCachedModels().find((m) => m.id === target.model);
+        if (args.model?.trim() && target.serviceTier) {
+          target.serviceTier = resolveModelServiceTier(target.serviceTier, modelPreset);
         }
+        const hasTurnServiceTierOverride = args.service_tier !== undefined;
+        let effectiveTurnTier;
+        if (hasTurnServiceTierOverride) {
+          effectiveTurnTier = resolveModelServiceTier(args.service_tier, modelPreset);
+          target.turnServiceTier = effectiveTurnTier;
+        } else {
+          delete target.turnServiceTier;
+          effectiveTurnTier = target.serviceTier ? resolveModelServiceTier(target.serviceTier, modelPreset) : "";
+        }
+        delete target.resolvedServiceTier;
         // Archive the latest turn before clearing the per-turn fields.
         const previous = target.responses.find(({ whipCount }) => whipCount === target.whipCount);
         if (previous && target.lastResponse.length > previous.text.length) {
@@ -768,6 +772,10 @@ server.registerTool(
         store.writeTurnInput(jobId, nextWhip, launchNonce, {
           version: 1, jobId, whipCount: nextWhip, launchNonce, prompt: args.prompt,
           worktree: false, isWhip: true,
+          baseServiceTier: target.serviceTier || "",
+          serviceTier: effectiveTurnTier,
+          serviceTierMode: effectiveTurnTier ? "override" : "inherit",
+          hasTurnServiceTierOverride,
         });
         target.whipCount = nextWhip;
         target.status = "running";
@@ -783,7 +791,10 @@ server.registerTool(
         target.diffStat = "";
         target.diffText = "";
         target.changedFiles = [];
-        addJobEvent(target, "whip", `第 ${nextWhip} 鞭返工：${args.prompt.slice(0, 220)}`);
+        const whipTierNote = hasTurnServiceTierOverride
+          ? ` [tier=${formatServiceTierLabel(effectiveTurnTier, modelPreset)}]`
+          : "";
+        addJobEvent(target, "whip", `第 ${nextWhip} 鞭返工${whipTierNote}：${args.prompt.slice(0, 220)}`);
         target.prompts = [...target.prompts, {
           whipCount: nextWhip,
           text: args.prompt.slice(0, MAX_STORED_PROMPT_CHARS),
@@ -834,6 +845,7 @@ server.registerTool(
     const jobs = reconcileIfNeeded();
     if (!args.job_id) {
       const list = sid ? jobs.filter((job) => job.sessionId === sid) : jobs;
+      const cachedModels = list.length > 0 ? store.loadCachedModels() : [];
       const listText =
         list.length === 0
           ? sid
@@ -843,8 +855,9 @@ server.registerTool(
               .slice(0, 15)
               .map(
                 (j) => {
-                  const tier = j.resolvedServiceTier || j.serviceTier;
-                  const tierPart = tier && tier !== "default" ? `/${formatServiceTierLabel(tier)}` : "";
+                  const tier = effectiveJobServiceTier(j);
+                  const preset = cachedModels.find((m) => m.id === j.model);
+                  const tierPart = tier && tier !== "default" ? `/${formatServiceTierLabel(tier, preset)}` : "";
                   return `- ${j.jobId} [${j.status}] ${j.agentName} · ${j.title} (${j.model}/${j.reasoningEffort}${tierPart}, whip=${j.whipCount})`;
                 }
               )

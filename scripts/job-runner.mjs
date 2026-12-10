@@ -6,14 +6,15 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { CodexAppServerClient, prepareWorktree } from "../src/codex-runtime.mjs";
-import { addJobEvent, createJobStore, finishJobRecord, loadJson } from "../src/job-store.mjs";
+import { addJobEvent, createJobStore, finishJobRecord, loadJson, normalizeServiceTier } from "../src/job-store.mjs";
 import { normalizeRateLimitsPayload } from "../src/rate-limits.mjs";
 
 const RUNNER_INSTANCE_ID = `inst_${process.pid}_${crypto.randomBytes(3).toString("hex")}`;
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PROGRESS_FIELDS = [
   "events", "lastResponse", "diffStat", "diffText", "changedFiles", "threadId", "cwd",
-  "worktreePath", "worktreeBase", "worktreePreparing", "originRepoRoot", "sandbox", "resolvedServiceTier",
+  "worktreePath", "worktreeBase", "worktreePreparing", "originRepoRoot", "sandbox",
+  "serviceTier", "turnServiceTier", "resolvedServiceTier",
 ];
 const TRANSIENT_SIGNAL_ERRORS = new Set(["ENOENT", "EBUSY", "EPERM", "EACCES", "EINTR", "EAGAIN"]);
 const DEFAULT_ABORT_REASON = "任务已被中止";
@@ -42,7 +43,10 @@ function readOptions() {
 }
 
 function copyProgress(target, source) {
-  for (const field of PROGRESS_FIELDS) target[field] = source[field];
+  for (const field of PROGRESS_FIELDS) {
+    if (source[field] === undefined) delete target[field];
+    else target[field] = source[field];
+  }
 }
 
 function warn(operation, error) {
@@ -281,6 +285,25 @@ async function run({ dataDir, jobId, whipCount, launchNonce }) {
         typeof input.prompt !== "string" || input.prompt.length === 0) {
       throw new Error("后台任务输入无效");
     }
+    const turnOptions = {};
+    if (typeof input.baseServiceTier === "string") {
+      const baseTier = normalizeServiceTier(input.baseServiceTier);
+      if (baseTier) liveJob.serviceTier = baseTier;
+      else delete liveJob.serviceTier;
+      dirty = true;
+    }
+    if (input.serviceTierMode === "override" || input.serviceTierMode === "inherit") {
+      const turnTier = normalizeServiceTier(input.serviceTier);
+      turnOptions.serviceTierMode = input.serviceTierMode;
+      turnOptions.serviceTier = input.serviceTierMode === "override" ? turnTier : "";
+      if (input.isWhip) {
+        if (input.hasTurnServiceTierOverride) liveJob.turnServiceTier = turnOptions.serviceTier;
+        else delete liveJob.turnServiceTier;
+      } else {
+        delete liveJob.turnServiceTier;
+      }
+      dirty = true;
+    }
 
     const { version } = JSON.parse(readFileSync(path.join(PLUGIN_ROOT, "package.json"), "utf8"));
     client = new CodexAppServerClient({
@@ -327,7 +350,7 @@ async function run({ dataDir, jobId, whipCount, launchNonce }) {
       await finalize(liveJob, "aborted", reason, "abort", reason);
       return;
     }
-    await client.runSingleTurn(liveJob, input.prompt);
+    await client.runSingleTurn(liveJob, input.prompt, turnOptions);
   }
 
   try {

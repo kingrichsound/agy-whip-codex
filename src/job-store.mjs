@@ -92,6 +92,24 @@ function canonicalServiceTierAlias(tier) {
   return tier === "fast" ? "priority" : tier;
 }
 
+function dedupeModelServiceTiers(tiers) {
+  const seen = new Set();
+  const result = [];
+  for (const item of tiers) {
+    const normalized = normalizeServiceTier(item?.id);
+    if (!normalized || normalized === "default") continue;
+    const canonical = canonicalServiceTierAlias(normalized);
+    if (seen.has(canonical)) continue;
+    seen.add(canonical);
+    result.push({
+      id: normalized,
+      name: item.name,
+      description: item.description ?? "",
+    });
+  }
+  return result;
+}
+
 function isSameServiceTier(a, b) {
   const normA = normalizeServiceTier(a);
   const normB = normalizeServiceTier(b);
@@ -122,6 +140,13 @@ function formatServiceTierLabel(tier, modelPreset) {
   if (norm === "ultrafast") return "Ultrafast";
   if (norm === "flex") return "Flex";
   return norm;
+}
+
+function effectiveJobServiceTier(job) {
+  if (!job) return "";
+  if (job.resolvedServiceTier) return normalizeServiceTier(job.resolvedServiceTier);
+  if (job.turnServiceTier !== undefined) return normalizeServiceTier(job.turnServiceTier);
+  return normalizeServiceTier(job.serviceTier);
 }
 const REQUIRED_SESSION_ID = z.string().refine((value) => Boolean(value.trim()), "session_id is required");
 const SESSION_ID_SCHEMA = REQUIRED_SESSION_ID.optional();
@@ -313,6 +338,9 @@ function sanitizeJob(raw) {
     model: typeof raw.model === "string" ? raw.model : DEFAULT_SETTINGS.model,
     reasoningEffort: typeof raw.reasoningEffort === "string" ? raw.reasoningEffort : DEFAULT_SETTINGS.reasoningEffort,
     ...(normalizeServiceTier(raw.serviceTier) ? { serviceTier: normalizeServiceTier(raw.serviceTier) } : {}),
+    ...(typeof raw.turnServiceTier === "string"
+      ? { turnServiceTier: normalizeServiceTier(raw.turnServiceTier) }
+      : {}),
     ...(normalizeServiceTier(raw.resolvedServiceTier)
       ? { resolvedServiceTier: normalizeServiceTier(raw.resolvedServiceTier) }
       : {}),
@@ -487,6 +515,7 @@ function summarizeJob(j, includeProgress = true) {
     model: j.model,
     reasoningEffort: j.reasoningEffort,
     ...(j.serviceTier ? { serviceTier: j.serviceTier } : {}),
+    ...(j.turnServiceTier !== undefined ? { turnServiceTier: j.turnServiceTier } : {}),
     ...(j.resolvedServiceTier ? { resolvedServiceTier: j.resolvedServiceTier } : {}),
     sandbox: j.sandbox,
     startedAt: j.startedAt,
@@ -601,7 +630,7 @@ const MODEL_PRESET_SCHEMA = z.object({
   id: z.string().trim().min(1),
   displayName: z.string().trim().min(1),
   efforts: z.array(EFFORT_SCHEMA),
-  serviceTiers: z.array(MODEL_SERVICE_TIER_SCHEMA).optional(),
+  serviceTiers: z.array(MODEL_SERVICE_TIER_SCHEMA).transform(dedupeModelServiceTiers).optional(),
   defaultServiceTier: SERVICE_TIER_SCHEMA.nullable().optional(),
 });
 const MODEL_CATALOG_SCHEMA = z.array(MODEL_PRESET_SCHEMA).min(1);
@@ -1064,7 +1093,8 @@ export {
   LATEST_RESPONSE_TRUNCATION, SNAPSHOT_RESPONSE_TRUNCATION, MAX_LINE_BYTES, DEFAULT_SETTINGS, DEFAULT_MODEL_PRESETS,
   EFFORT_SCHEMA, SERVICE_TIER_SCHEMA, SERVICE_TIER_INPUT_SCHEMA, REQUIRED_SESSION_ID, SESSION_ID_SCHEMA, AGENT_NAME,
   SANDBOX_ENUM, VALID_STATUSES, SANDBOX_RANK, LAUNCH_CLAIM_DEADLINE_MS, RUNNER_HEARTBEAT_STALE_MS,
-  normalizeServiceTier, isSameServiceTier, resolveModelServiceTier, formatServiceTierLabel,
+  normalizeServiceTier, canonicalServiceTierAlias, dedupeModelServiceTiers, isSameServiceTier, resolveModelServiceTier,
+  formatServiceTierLabel, effectiveJobServiceTier,
   defaultAgentName, sliceResponseText, sliceTailSurrogateSafe, truncateDiffText, truncateResponseText, archiveResponseText,
   sanitizeSettings, sanitizeJob, isPidAlive, ownerPid, saveJson, loadJson, loadJsonStrict, withFileLock, addJobEvent,
   buildTurnResponse, finishJobRecord, snapshotResponses, summarizeJob, signalName, createJobStore,

@@ -95,6 +95,7 @@ interface JobSummary {
   model: string;
   reasoningEffort: string;
   serviceTier?: string;
+  turnServiceTier?: string;
   resolvedServiceTier?: string;
   sandbox: string;
   startedAt: string;
@@ -448,7 +449,7 @@ function serviceTierLabel(tier?: string, modelId?: string): string {
   return norm;
 }
 
-function setDraftModel(model: string) {
+function setDraftModel(model: string, { resetUnsupportedTier = true } = {}) {
   draftSettings.model = model;
   const preset = modelPresets.find((m) => m.id === model);
   const supported = preset?.efforts;
@@ -458,7 +459,8 @@ function setDraftModel(model: string) {
   const currentTier = normalizeServiceTier(draftSettings.serviceTier);
   if (currentTier && currentTier !== "default" && preset && Array.isArray(preset.serviceTiers)) {
     const matched = preset.serviceTiers.find((item) => item.id === currentTier || isSameServiceTier(item.id, currentTier));
-    draftSettings.serviceTier = matched ? matched.id : "";
+    if (matched) draftSettings.serviceTier = matched.id;
+    else if (resetUnsupportedTier) draftSettings.serviceTier = "";
   }
 }
 
@@ -517,8 +519,13 @@ function renderServiceTierButtons() {
   const options: ModelServiceTier[] = [
     { id: "", name: "跟随配置", description: "不覆盖，继承 ~/.codex/config.toml 的 service_tier" },
     { id: "default", name: "标准", description: "显式使用标准服务等级 (service_tier=default)" },
-    ...modelTiers,
   ];
+  for (const tier of modelTiers) {
+    const norm = normalizeServiceTier(tier.id);
+    if (!norm || norm === "default") continue;
+    if (options.some((item) => isSameServiceTier(item.id, norm))) continue;
+    options.push({ ...tier, id: norm });
+  }
   if (currentTier && currentTier !== "default" && !options.some((item) => isSameServiceTier(item.id, currentTier))) {
     options.push({
       id: currentTier,
@@ -526,21 +533,50 @@ function renderServiceTierButtons() {
       description: `service_tier=${currentTier}`,
     });
   }
-  const html = options
-    .map((tier) => {
-      const active = isSameServiceTier(tier.id, currentTier);
-      const title = tier.description || tier.name;
-      return `<button type="button" data-service-tier="${escapeHtml(tier.id)}" class="${active ? "active" : ""}" aria-pressed="${active}" title="${escapeHtml(title)}">${escapeHtml(tier.name)}</button>`;
-    })
-    .join("");
-  if (!setButtonList(el.serviceTierSeg, html, "data-service-tier")) return;
-  el.serviceTierSeg.querySelectorAll<HTMLButtonElement>("button").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      draftSettings.serviceTier = btn.dataset.serviceTier ?? "";
-      settingsRevision += 1;
-      syncSettingsUi();
-    });
+
+  const focused = document.activeElement;
+  const focusKey = focused && el.serviceTierSeg.contains(focused) ? focused.getAttribute("data-service-tier") : null;
+  const pool = Array.from(el.serviceTierSeg.querySelectorAll<HTMLButtonElement>("button[data-service-tier]"));
+  const nextButtons: HTMLButtonElement[] = [];
+
+  for (const tier of options) {
+    const active = isSameServiceTier(tier.id, currentTier);
+    const title = tier.description || tier.name;
+    let idx = pool.findIndex((btn) => (btn.dataset.serviceTier ?? "") === tier.id);
+    if (idx === -1) idx = pool.findIndex((btn) => isSameServiceTier(btn.dataset.serviceTier ?? "", tier.id));
+    let btn: HTMLButtonElement;
+    if (idx >= 0) {
+      btn = pool.splice(idx, 1)[0];
+    } else {
+      btn = document.createElement("button");
+      btn.type = "button";
+      btn.addEventListener("click", () => {
+        draftSettings.serviceTier = btn.dataset.serviceTier ?? "";
+        settingsRevision += 1;
+        syncSettingsUi();
+      });
+    }
+    btn.dataset.serviceTier = tier.id;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", String(active));
+    btn.title = title;
+    btn.textContent = tier.name;
+    nextButtons.push(btn);
+  }
+
+  for (const stale of pool) stale.remove();
+  nextButtons.forEach((btn, index) => {
+    const currentAtIndex = el.serviceTierSeg.children[index];
+    if (currentAtIndex !== btn) {
+      el.serviceTierSeg.insertBefore(btn, currentAtIndex ?? null);
+    }
   });
+
+  if (focusKey !== null && !el.serviceTierSeg.contains(document.activeElement)) {
+    const target =
+      nextButtons.find((btn) => isSameServiceTier(btn.dataset.serviceTier ?? "", focusKey)) ?? nextButtons[0];
+    target?.focus({ preventScroll: true });
+  }
 }
 
 function syncSettingsUi() {
@@ -950,7 +986,9 @@ function renderSnapshot(snap: Snapshot) {
       const sel = j.jobId === selectedJobId ? "selected" : "";
       const whipBadge =
         j.whipCount > 0 ? `<span class="badge whip">第 ${j.whipCount} 鞭</span>` : "";
-      const jobTier = normalizeServiceTier(j.resolvedServiceTier || j.serviceTier);
+      const rawJobTier =
+        j.resolvedServiceTier || (j.turnServiceTier !== undefined ? j.turnServiceTier : j.serviceTier);
+      const jobTier = normalizeServiceTier(rawJobTier);
       const speedBadge =
         jobTier && jobTier !== "default"
           ? `<span class="badge speed" title="service_tier=${escapeHtml(jobTier)}">${escapeHtml(serviceTierLabel(jobTier, j.model))}</span>`
@@ -1443,8 +1481,18 @@ el.settingsToggle.addEventListener("click", () => {
 });
 
 el.inputModel.addEventListener("input", () => {
-  setDraftModel(el.inputModel.value.trim());
+  setDraftModel(el.inputModel.value.trim(), { resetUnsupportedTier: false });
   settingsRevision += 1;
+  syncSettingsUi();
+});
+
+el.inputModel.addEventListener("change", () => {
+  const prevTier = draftSettings.serviceTier;
+  const prevEffort = draftSettings.reasoningEffort;
+  setDraftModel(el.inputModel.value.trim(), { resetUnsupportedTier: true });
+  if (draftSettings.serviceTier !== prevTier || draftSettings.reasoningEffort !== prevEffort) {
+    settingsRevision += 1;
+  }
   syncSettingsUi();
 });
 

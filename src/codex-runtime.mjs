@@ -7,8 +7,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import {
   DEFAULT_MODEL_PRESETS, EFFORT_SCHEMA, SERVICE_TIER_SCHEMA, MAX_EVENTS_PER_JOB, MAX_LINE_BYTES, MAX_STORED_RESPONSE_CHARS,
-  addJobEvent, createJobStore, finishJobRecord, formatServiceTierLabel, isSameServiceTier, normalizeServiceTier,
-  sliceTailSurrogateSafe, truncateDiffText,
+  addJobEvent, canonicalServiceTierAlias, createJobStore, finishJobRecord, formatServiceTierLabel, isSameServiceTier,
+  normalizeServiceTier, sliceTailSurrogateSafe, truncateDiffText,
 } from "./job-store.mjs";
 
 const DEFAULT_PLUGIN_ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -520,42 +520,42 @@ const TURN_EVENT_METHODS = new Set([
   "turn/diff/updated", "turn/completed", "error",
 ]);
 
+function parseModelServiceTierEntries(entries, { allowObjects = true } = {}) {
+  const seen = new Set();
+  const tiers = [];
+  for (const entry of entries) {
+    const rawId = allowObjects && entry && typeof entry === "object" ? entry.id : entry;
+    const parsedId = SERVICE_TIER_SCHEMA.safeParse(rawId);
+    if (!parsedId.success) continue;
+    const normalized = normalizeServiceTier(parsedId.data);
+    if (!normalized || normalized === "default") continue;
+    const canonical = canonicalServiceTierAlias(normalized);
+    if (seen.has(canonical)) continue;
+    seen.add(canonical);
+    const rawName = allowObjects && typeof entry?.name === "string" ? entry.name.trim() : "";
+    const rawDescription = allowObjects && typeof entry?.description === "string" ? entry.description.trim() : "";
+    tiers.push({
+      id: normalized,
+      name: (rawName || formatServiceTierLabel(normalized)).slice(0, 64),
+      description: rawDescription.slice(0, 240),
+    });
+  }
+  return tiers;
+}
+
 function parseModelServiceTiers(model) {
   const rawTiers = model.serviceTiers ?? model.service_tiers;
-  if (Array.isArray(rawTiers)) {
-    const seen = new Set();
-    const tiers = [];
-    for (const entry of rawTiers) {
-      const parsedId = SERVICE_TIER_SCHEMA.safeParse(entry?.id ?? entry);
-      if (!parsedId.success || seen.has(parsedId.data)) continue;
-      seen.add(parsedId.data);
-      const rawName = typeof entry?.name === "string" ? entry.name.trim() : "";
-      const rawDescription = typeof entry?.description === "string" ? entry.description.trim() : "";
-      tiers.push({
-        id: parsedId.data,
-        name: (rawName || formatServiceTierLabel(parsedId.data)).slice(0, 64),
-        description: rawDescription.slice(0, 240),
-      });
-    }
-    return tiers;
-  }
   const rawSpeedTiers = model.additionalSpeedTiers ?? model.additional_speed_tiers;
-  if (Array.isArray(rawSpeedTiers)) {
-    const seen = new Set();
-    const tiers = [];
-    for (const entry of rawSpeedTiers) {
-      const parsedId = SERVICE_TIER_SCHEMA.safeParse(entry);
-      if (!parsedId.success || seen.has(parsedId.data)) continue;
-      seen.add(parsedId.data);
-      tiers.push({
-        id: parsedId.data,
-        name: formatServiceTierLabel(parsedId.data),
-        description: "",
-      });
-    }
-    return tiers;
+  const hasTiers = Array.isArray(rawTiers);
+  const hasSpeedTiers = Array.isArray(rawSpeedTiers);
+  if (!hasTiers && !hasSpeedTiers) return undefined;
+  const primary = hasTiers ? parseModelServiceTierEntries(rawTiers, { allowObjects: true }) : [];
+  if (primary.length > 0) return primary;
+  if (hasSpeedTiers) {
+    const fallback = parseModelServiceTierEntries(rawSpeedTiers, { allowObjects: false });
+    if (fallback.length > 0) return fallback;
   }
-  return undefined;
+  return [];
 }
 
 function parseListedModels(result) {
@@ -593,6 +593,14 @@ function rateLimitsUnsupported(error) {
   const accountMode = /\b(?:plan|subscription|api[ -]?key|chatgpt)\b/i;
   const unsupported = /\b(?:unsupported|not supported|only (?:available|supported)|requires? chatgpt)\b/i;
   return accountMode.test(message) && unsupported.test(message);
+}
+
+// In Codex app-server protocol (Option<Option<ServiceTier>> across v0.128-v0.174+),
+// omitting `serviceTier` inherits the config/thread default, while `serviceTier: null`
+// explicitly selects standard speed without breaking older enum parsers that reject "default".
+function encodeRpcServiceTier(tier) {
+  if (!tier) return undefined;
+  return tier === "default" ? null : tier;
 }
 
 class CodexAppServerClient {
@@ -1088,20 +1096,48 @@ class CodexAppServerClient {
     await this.onProgress?.(job, { immediate: true });
   }
 
-  async executeTurn(job, prompt) {
+  async readEffectiveConfigServiceTier(conn, cwd) {
+    try {
+      const res = await this.sendRequestOn(conn, "config/read", cwd ? { cwd } : {}, 5_000);
+      const cfg = res?.config;
+      if (!cfg || typeof cfg !== "object") return "";
+      const rawTier = cfg.service_tier ?? cfg.serviceTier;
+      return normalizeServiceTier(rawTier) || "default";
+    } catch {
+      return "";
+    }
+  }
+
+  async executeTurn(job, prompt, turnOptions = {}) {
     if (job.cancelRequested) return;
     const conn = await this.ensureConnected();
     if (job.cancelRequested) return;
     await this.applySandboxCeiling(job);
     if (job.cancelRequested) return;
 
-    const requestedTier = normalizeServiceTier(job.serviceTier);
+    const explicitRequestedTier =
+      turnOptions.serviceTierMode === "inherit"
+        ? ""
+        : normalizeServiceTier(
+            turnOptions.serviceTier !== undefined
+              ? turnOptions.serviceTier
+              : (job.turnServiceTier !== undefined ? job.turnServiceTier : job.serviceTier)
+          );
+    const tierMode = turnOptions.serviceTierMode ?? (explicitRequestedTier ? "override" : "inherit");
+    let rpcTier = tierMode === "override" ? explicitRequestedTier : "";
+    if (tierMode === "inherit" && job.threadId) {
+      rpcTier = await this.readEffectiveConfigServiceTier(conn, job.cwd);
+      if (job.cancelRequested) return;
+    }
+
+    let returnedTier = "";
+    const threadRpcTier = encodeRpcServiceTier(rpcTier);
     if (!conn.resumedThreads.has(job.threadId)) {
       const threadId = job.threadId;
       const params = {
         cwd: job.cwd,
         model: job.model,
-        ...(requestedTier ? { serviceTier: requestedTier } : {}),
+        ...(threadRpcTier !== undefined ? { serviceTier: threadRpcTier } : {}),
         sandbox: job.sandbox,
         approvalPolicy: "never",
         config: threadConfig(job, this),
@@ -1113,19 +1149,29 @@ class CodexAppServerClient {
         if (!result?.thread?.id) throw new Error("codex app-server 未返回 thread.id");
         job.threadId = result.thread.id;
       }
-      const returnedTier = normalizeServiceTier(result?.serviceTier ?? result?.service_tier);
-      const tierChanged = Boolean(returnedTier && returnedTier !== job.resolvedServiceTier);
+      const hasReturnedTier =
+        result != null && (Object.hasOwn(result, "serviceTier") || Object.hasOwn(result, "service_tier"));
+      const rawReturnedTier = result?.serviceTier ?? result?.service_tier;
+      returnedTier = hasReturnedTier
+        ? (rawReturnedTier == null || (typeof rawReturnedTier === "string" && !rawReturnedTier.trim())
+            ? "default"
+            : normalizeServiceTier(rawReturnedTier))
+        : "";
+      const prevResolvedTier = job.resolvedServiceTier;
       if (returnedTier) {
         job.resolvedServiceTier = returnedTier;
-        if (requestedTier && !isSameServiceTier(requestedTier, returnedTier)) {
+        if (explicitRequestedTier && !isSameServiceTier(explicitRequestedTier, returnedTier)) {
           this.emitEvent(
             conn,
             job,
             "tier",
-            `请求的 ${formatServiceTierLabel(requestedTier)} 未生效，Codex 实际使用 ${formatServiceTierLabel(returnedTier)} (${returnedTier})`
+            `请求的 ${formatServiceTierLabel(explicitRequestedTier)} 未生效，Codex 实际使用 ${formatServiceTierLabel(returnedTier)} (${returnedTier})`
           );
         }
+      } else if (prevResolvedTier !== undefined) {
+        delete job.resolvedServiceTier;
       }
+      const tierChanged = job.resolvedServiceTier !== prevResolvedTier;
       conn.resumedThreads.add(job.threadId);
       if (!threadId || tierChanged) await this.onProgress?.(job, { immediate: true });
     }
@@ -1134,6 +1180,7 @@ class CodexAppServerClient {
     await this.applySandboxCeiling(job);
     if (job.cancelRequested) return;
 
+    const turnRpcTier = encodeRpcServiceTier(returnedTier && rpcTier ? returnedTier : rpcTier);
     job._turnStreamText = "";
     job._finalAgentMessages = "";
     job._turnError = undefined;
@@ -1145,7 +1192,7 @@ class CodexAppServerClient {
         input: [{ type: "text", text: prompt, text_elements: [] }],
         model: job.model,
         effort: job.reasoningEffort,
-        ...(requestedTier ? { serviceTier: requestedTier } : {}),
+        ...(turnRpcTier !== undefined ? { serviceTier: turnRpcTier } : {}),
         cwd: job.cwd,
         approvalPolicy: "never",
         sandboxPolicy: buildSandboxPolicy(job),
@@ -1175,7 +1222,7 @@ class CodexAppServerClient {
     }
   }
 
-  async runSingleTurn(job, prompt) {
+  async runSingleTurn(job, prompt, turnOptions = {}) {
     if (job.status !== "running") return job;
     if (this.activeJob) throw new Error("This Codex app-server client is already running a turn.");
     this.activeJob = job;
@@ -1187,7 +1234,7 @@ class CodexAppServerClient {
       let eventText;
       let turn;
       try {
-        turn = await this.executeTurn(job, prompt);
+        turn = await this.executeTurn(job, prompt, turnOptions);
       } catch (failure) {
         if (this.conn && !this.conn.closed) this.failProcess(this.conn, failure);
         error = errorMessage(failure);

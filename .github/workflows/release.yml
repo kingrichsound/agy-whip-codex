@@ -59,6 +59,7 @@ jobs:
           node --check src/codex-runtime.mjs
           node --check src/rate-limits.mjs
           node --check src/workspace.mjs
+          node --check src/worktree-cleanup.mjs
           node --check src/update-check.mjs
           node --check src/board-store.mjs
           node --check src/dragon-speak.mjs

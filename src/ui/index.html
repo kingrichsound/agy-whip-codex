@@ -574,6 +574,12 @@
       gap: 8px;
       flex-wrap: wrap;
     }
+    #clear-history-hint {
+      margin-top: -8px;
+      color: var(--ink-3);
+      font-size: 11.5px;
+      text-align: right;
+    }
 
     .scope-pills {
       display: inline-flex;
@@ -1108,9 +1114,10 @@
             <button type="button" class="scope-btn active" data-scope="session" role="tab">当前会话 (未绑定)</button>
             <button type="button" class="scope-btn" data-scope="all" role="tab">全部历史</button>
           </div>
-          <button type="button" id="btn-clear-history" title="清理当前视图下的非运行中历史记录" disabled>清空</button>
+          <button type="button" id="btn-clear-history" aria-describedby="clear-history-hint" disabled>清空</button>
         </div>
       </div>
+      <div id="clear-history-hint" hidden></div>
       <div class="jobs-list" id="jobs-list">
         <div class="empty">当前面板尚未绑定到具体会话。可在上方下拉框选择会话，或在对话中派发新任务后自动绑定。</div>
       </div>
@@ -1155,8 +1162,16 @@
           <div style="display:flex; gap:8px;">
             <button type="button" class="danger" id="btn-abort-job" style="display:none;">一键急停</button>
             <button type="button" class="soft" id="btn-delete-job">删除记录</button>
+            <button type="button" class="soft" id="btn-cleanup-worktree" aria-expanded="false" aria-controls="cleanup-confirm" hidden>清理 Worktree</button>
           </div>
           <span class="section-meta" id="detail-thread"></span>
+        </div>
+        <div class="action-row" id="cleanup-confirm" hidden>
+          <span class="board-meta" id="cleanup-warning"></span>
+          <div>
+            <button type="button" id="btn-cleanup-cancel" aria-describedby="cleanup-warning">取消</button>
+            <button type="button" class="danger" id="btn-cleanup-confirm" aria-describedby="cleanup-warning">确认强制清理</button>
+          </div>
         </div>
 
         <div id="whip-box" style="display:none; flex-direction:column; gap:8px;">

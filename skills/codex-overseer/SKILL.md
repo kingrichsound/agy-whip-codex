@@ -35,7 +35,7 @@ pane.
 - `codex_status`: Reads the job status, final Codex response, and frozen `git diff --stat`. Omit `job_id` to list jobs.
 - `codex_trace(job_id, ...)` reads timestamped execution events on demand. When you need to verify what Codex executed, pass `types: ["cmd", "patch", "tool", "search", "error"]` to inspect commands, exit codes, touched file paths, tool calls, and errors. Pass the returned `next_offset` as `offset` to read the next page. The default `limit` is 30 and the maximum is 100.
 - `codex_abort`: Sends a native `turn/interrupt` signal to stop a running job.
-- `codex_worktree_cleanup(job_id, session_id, force?)` removes a terminal job's detached worktree. Use `force` only when the user has authorized discarding any remaining changes.
+- `codex_worktree_cleanup(job_id, session_id, force?)` removes a terminal job's detached worktree. Never pass `force: true` without explicit user authorization to discard changes or remove an orphaned worktree.
 - `board_pin(session_id, key, title, content)` publishes a shared contract. `board_read(session_id, since_seq?, limit?)` reads it and the message feed. `board_post(session_id, body, type?, to?, from?)` posts a message. `board_clear(session_id, target?, pin_keys?, message_seqs?, before_seq?)` clears all pins and messages (default), clears one section (`target: "pins" | "messages"`), or selectively unpins contracts (`pin_keys`) and deletes messages (`message_seqs` or `before_seq` while keeping `seq` monotonic). Every board call requires the current Conversation ID.
 
 ## Overseer Dragon-Speak (Optional L0–L3)
@@ -62,7 +62,7 @@ pane.
 
    Copy `--keepalive-until` from the dispatch response when present. On exit 0 with `{"keepalive":1}`, immediately rerun the same `wait-job.mjs` command with the latest `--board-since` and original `--keepalive-until`. Send no user-facing text and do not call `codex_status`.
 5. A board post is asynchronous. To wake an idle `@agent` worker, use `codex_whip` with its `job_id` and the same `session_id`. Tell it which message or pin to read. Cap automated handoffs at two hops by default and three at most. At the cap, handle the work directly or report the blocker.
-6. Inspect each worktree's changes, integrate them into the original repository, and verify the combined result. Run `codex_worktree_cleanup` after merging. Git refuses to remove a dirty worktree by default.
+6. Inspect each worktree's changes, integrate them into the original repository, and verify the combined result. After merging, call `codex_worktree_cleanup` for each job, check the result, and report any remaining worktrees and why cleanup failed.
 
 ## Wait for Completion
 

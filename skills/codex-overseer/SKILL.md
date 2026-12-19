@@ -23,6 +23,15 @@ settings (initially `gpt-6.2-sol` with `high` reasoning effort), enforces the
 sidebar sandbox ceiling on every turn, and streams live progress into the side
 pane.
 
+## Optional task routing
+
+Default to **Manual** (saved settings and explicit overrides). Only when the user
+explicitly requests **Eco**, **Balanced**, or **Throughput** for Codex delegation,
+read [task routing](references/task-routing.md) before dispatch. This request
+authorizes per-task `model` and `reasoning_effort` overrides for that assignment
+and its follow-ups. Keep speed, permissions, and saved settings separate.
+A profile name alone never starts a job.
+
 ## Mounted MCP Tools
 
 - Pass `session_id` from the current Antigravity `Conversation ID` in `<user_information>` when opening the monitor, dispatching, listing jobs, or looking up an individual job. This scopes the monitor and job lookups to the current conversation.

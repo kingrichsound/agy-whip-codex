@@ -98,6 +98,14 @@ git clone https://github.com/kingrichsound/agy-whip-codex.git "$p" && cd "$p" &&
 
 ---
 
+## 可选任务调度
+
+默认使用 **Manual**，沿用侧边栏设置。派活时可在提示词中指定 **Eco**（节省额度）、**Balanced**（按难度分配）或 **Throughput**（优先缩短交付时间、保留 Gemini 上下文）。选择仅适用于本次任务及其回鞭，速度档位仍由用户单独指定。
+
+> 用 Throughput 调度 Codex，排查导出失败的原因，修复后跑回归测试。
+
+详见[任务分工与返工规则](skills/codex-overseer/references/task-routing.md)。
+
 ## 常用口令
 
 平时正常聊天零打扰，需要 Codex 时直接自然语言点名（或 `/codex-overseer`）：

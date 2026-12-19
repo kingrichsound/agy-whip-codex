@@ -98,6 +98,14 @@ No restart needed — toggle **Codex 监工** in **Customizations** or open it v
 
 ---
 
+## Optional task routing
+
+**Manual** uses the saved sidebar settings by default. In a delegation request, choose **Eco** to conserve quota, **Balanced** to match effort to complexity, or **Throughput** to prioritize delivery time and preserve Gemini context. The choice covers this assignment and its follow-ups. Speed stays under separate user control.
+
+> Use Throughput to delegate the export failure to Codex. Find the cause, fix it, and run the regression tests.
+
+See [task routing and rework](skills/codex-overseer/references/task-routing.md).
+
 ## Example Prompts
 
 Call Codex naturally whenever needed (or use `/codex-overseer`):

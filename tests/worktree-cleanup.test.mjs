@@ -53,6 +53,27 @@ test("a detached commit needs confirmation until merged into the original branch
   assert.equal((await cleanup()).code, "REMOVED");
 });
 
+test("missing registered worktrees retain unmerged commits until confirmed", async (t) => {
+  const { tree, cleanup } = await fixture(t);
+  git(tree, "commit", "-q", "--allow-empty", "-m", "detached");
+  await fs.rm(tree, { recursive: true });
+  const app = { source: "app", scope: "all", whipCount: 0 };
+  const check = await cleanup(app);
+  assert.equal(check.code, "DIRTY");
+  assert.equal((await cleanup({ ...app, force: true, confirmation: check.confirmation })).code, "REMOVED");
+});
+
+test("a new detached commit invalidates a dirty confirmation", async (t) => {
+  const { tree, cleanup } = await fixture(t);
+  const app = { source: "app", scope: "all", whipCount: 0 };
+  git(tree, "commit", "-q", "--allow-empty", "-m", "first");
+  const { confirmation } = await cleanup(app);
+  assert.ok(confirmation);
+  git(tree, "commit", "-q", "--allow-empty", "-m", "second");
+  assert.equal((await cleanup({ ...app, force: true, confirmation })).code, "STALE_CONFIRMATION");
+  assert.equal(git(tree, "log", "-1", "--format=%s"), "second");
+});
+
 test("explicit force removes a clean worktree with an initialized submodule", async (t) => {
   const { origin, tree, cleanup } = await fixture(t);
   git(tree, "-c", "protocol.file.allow=always", "submodule", "add", "-q", origin, "module");
@@ -68,6 +89,34 @@ test("worktree path comparison folds drive and directory case only on Windows", 
   assert.equal((await cleanup()).code, process.platform === "win32" ? "REMOVED" : "INVALID_LOCATION");
 });
 
+test("file links and links to internal directories allow cleanup", async (t) => {
+  const { tree, cleanup } = await fixture(t);
+  const child = path.join(tree, "child");
+  await fs.mkdir(child);
+  await fs.writeFile(path.join(child, "file"), "data");
+  await fs.symlink(child, path.join(tree, "internal"), process.platform === "win32" ? "junction" : "dir");
+  try {
+    await fs.symlink("child/file", path.join(tree, "file-link"), "file");
+    await fs.symlink("missing", path.join(tree, "dangling"), "file");
+  } catch (error) {
+    if (process.platform !== "win32" || error.code !== "EPERM") throw error;
+    // Without SeCreateSymbolicLinkPrivilege, simulate only the two file entries.
+    const { readdir, readlink, stat } = fs;
+    const links = new Map([[path.join(tree, "file-link"), "child/file"], [path.join(tree, "dangling"), "missing"]]);
+    for (const link of links.keys()) await fs.writeFile(link, "");
+    t.mock.method(fs, "readdir", async (dir, opts) => {
+      const entries = await readdir(dir, opts);
+      for (const entry of entries) {
+        if (links.has(path.join(dir, entry.name))) entry.isSymbolicLink = () => true;
+      }
+      return entries;
+    });
+    t.mock.method(fs, "readlink", (file) => links.get(file) ?? readlink(file));
+    t.mock.method(fs, "stat", (file) => stat(links.has(file) ? path.join(tree, links.get(file)) : file));
+  }
+  assert.equal((await cleanup({ force: true })).code, "REMOVED");
+});
+
 test("nested directory links and junctions block both Git and orphan removal", async (t) => {
   const { root, tree, origin, cleanup } = await fixture(t);
   const outside = path.join(root, "outside");
@@ -76,6 +125,11 @@ test("nested directory links and junctions block both Git and orphan removal", a
   await fs.mkdir(nested);
   await fs.writeFile(path.join(outside, "keep"), "untouched");
   await fs.symlink(outside, path.join(nested, "link"), process.platform === "win32" ? "junction" : "dir");
+  if (process.platform === "win32") {
+    await fs.rename(outside, outside + "-moved");
+    assert.equal((await cleanup({ force: true })).code, "UNSAFE_PATH");
+    await fs.rename(outside + "-moved", outside);
+  }
   for (const orphan of [false, true]) {
     if (orphan) await fs.rename(origin, origin + "-moved");
     const result = await cleanup({ force: true });
@@ -139,6 +193,9 @@ test("another running job blocks cleanup in the tree or a child, but not a sibli
   assert.equal((await cleanup()).code, "BUSY");
   update((jobs) => { jobs[1].cwd = path.join(tree, "src"); });
   assert.equal((await cleanup({ force: true })).code, "BUSY");
+  await fs.symlink(tree, tree + "-alias", process.platform === "win32" ? "junction" : "dir");
+  update((jobs) => { jobs[1].cwd = tree + "-alias"; });
+  assert.equal((await cleanup()).code, "BUSY");
   update((jobs) => { jobs[1].cwd = tree + "-other"; });
   assert.equal((await cleanup()).code, "REMOVED");
 });

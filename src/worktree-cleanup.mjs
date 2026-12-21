@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import crypto from "node:crypto";
+import { realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -52,11 +53,21 @@ function validLocation(job, worktreesDir) {
     typeof job.originRepoRoot === "string" && Boolean(job.originRepoRoot.trim()) && path.isAbsolute(job.originRepoRoot);
 }
 
+function containsPath(root, file) {
+  const relative = path.relative(root, file);
+  return !path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path.sep);
+}
+
+// updateJobs 持锁期间的回调是同步的。
+function canonicalPath(file) {
+  try { return realpathSync.native(file); } catch { return path.resolve(file); }
+}
+
 function runningInWorktree(jobs, target) {
+  const root = canonicalPath(target.worktreePath);
   return jobs.some((job) => {
     if (job.jobId === target.jobId || job.status !== "running" || !job.cwd) return false;
-    const relative = path.relative(target.worktreePath, job.cwd);
-    return !path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path.sep);
+    return containsPath(root, canonicalPath(job.cwd)) || containsPath(target.worktreePath, job.cwd);
   });
 }
 
@@ -83,8 +94,8 @@ async function inspectLocation(job, worktreesDir) {
   return { path: actual, fingerprint: `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`, missing: false };
 }
 
-// Git for Windows 可能递归进入 Junction。不跟随链接判断目标类型，遇到链接一律停止。
-async function hasUnsafeLink(root) {
+// Git for Windows 可能递归进入 Junction。只检查链接目标，不沿链接遍历。
+async function hasUnsafeLink(root, internal = new Set()) {
   const pending = [root];
   const seen = new Set();
   while (pending.length) {
@@ -94,7 +105,26 @@ async function hasUnsafeLink(root) {
     if (stat.isSymbolicLink() || !stat.isDirectory() || seen.has(id)) return true;
     seen.add(id);
     for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
-      if (entry.isSymbolicLink()) return true;
+      if (entry.isSymbolicLink()) {
+        const link = path.join(dir, entry.name);
+        try {
+          const target = await fs.readlink(link);
+          const stat = await fs.stat(link).catch(async (error) => {
+            if (error.code !== "ENOENT" || target.endsWith(path.sep) || target.endsWith("/")) throw error;
+            // Windows 的 lstat 不区分悬空的文件链接和目录链接，按文件属性复核。
+            if (process.platform === "win32") {
+              const { stdout } = await execFileAsync(path.join(process.env.SystemRoot, "System32", "cmd.exe"),
+                ["/d", "/u", "/c", "dir /b /a:-d"], { cwd: dir, encoding: "utf16le", windowsHide: true });
+              if (!stdout.split("\r\n").includes(entry.name)) throw error;
+            }
+          });
+          if (stat?.isDirectory()) {
+            const actual = await fs.realpath(link);
+            if (!containsPath(root, actual) || containsPath(actual, dir)) return true;
+            internal.add(link);
+          }
+        } catch { return true; }
+      }
       if (entry.isDirectory()) pending.push(path.join(dir, entry.name));
     }
   }
@@ -150,7 +180,8 @@ async function registration(job, location) {
     if (!first.startsWith("worktree ")) continue;
     const registeredPath = first.slice("worktree ".length);
     if (samePath(registeredPath, location.path) || samePath(registeredPath, job.worktreePath)) {
-      return { path: registeredPath, locked: fields.some((field) => field === "locked" || field.startsWith("locked ")) };
+      const head = fields.find((field) => field.startsWith("HEAD "))?.slice(5) ?? "";
+      return { path: registeredPath, head, locked: fields.some((field) => field === "locked" || field.startsWith("locked ")) };
     }
   }
   return null;
@@ -176,8 +207,7 @@ async function verifiedOrphan(location, jobId) {
   }
 }
 
-async function hasUnmergedHead(job, location) {
-  const head = (await git(location.path, ["rev-parse", "HEAD"])).trim();
+async function hasUnmergedHead(job, head) {
   if (head === job.worktreeBase) return false;
   // 只查本地分支，排除 git branch 输出中的 detached HEAD 伪条目。
   if (await git(job.originRepoRoot, ["for-each-ref", "--count=1", "--contains", head, "refs/heads"])) return false;
@@ -205,21 +235,35 @@ async function checkWorktree(job, location) {
     return { code: "ORPHAN", entry, message: "上次清理未完成，强制清理将永久删除 Worktree 目录及其剩余内容" };
   }
   if (!entry) return { code: location.missing ? "ALREADY_GONE" : "UNVERIFIED_WORKTREE" };
-  if (location.missing) return { code: "REGISTERED_MISSING", entry };
-  const status = await git(location.path, ["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignore-submodules=none"]);
-  if (await hasUnmergedHead(job, location)) {
+  const status = location.missing ? "" : await git(location.path,
+    ["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignore-submodules=none"]);
+  if (!location.missing) entry.head = (await git(location.path, ["rev-parse", "HEAD"])).trim();
+  if (entry.head && await hasUnmergedHead(job, entry.head)) {
     const changes = status.length ? "，并丢弃未提交的改动或未跟踪的文件" : "";
     return { code: "DIRTY", entry, message: `Worktree 存在未合并提交，强制清理将永久丢失这些提交${changes}` };
   }
+  if (location.missing) return { code: "REGISTERED_MISSING", entry };
   return { code: status.length ? "DIRTY" : "CLEAN", entry };
 }
 
-async function removeRegistered(job, location, entry, force) {
+async function removeRegistered(job, location, entry, force, internal, unchanged) {
   // 只注销目标条目。既不 prune 其他任务，也不使用能绕过锁的双重 --force。
   try {
     await git(job.originRepoRoot, ["worktree", "remove", ...(force ? ["--force"] : []), entry.path]);
   } catch (error) {
-    if (!location.missing) throw error;
+    if (!location.missing) {
+      // Git for Windows 可能先删除目标再留下内部 Junction，此时只移除已检查的链接和空目录。
+      if (process.platform !== "win32" || !internal.size || await registration(job, location) || !await unchanged()) throw error;
+      const dirs = new Set([location.path]);
+      for (const link of internal) {
+        const parent = path.dirname(link);
+        if (!await lstatIfPresent(parent)) continue;
+        if (!samePath(await fs.realpath(parent), parent)) throw error;
+        if ((await lstatIfPresent(link))?.isSymbolicLink()) await fs.unlink(link);
+        for (let dir = parent; !dirs.has(dir); dir = path.dirname(dir)) dirs.add(dir);
+      }
+      for (const dir of [...dirs].sort((a, b) => b.length - a.length)) await fs.rmdir(dir);
+    }
     // 已缺失的目录以 Git 复查结果为准。
   }
   if (await registration(job, location)) return result(job, "STILL_REGISTERED");
@@ -241,12 +285,14 @@ async function clean(job, worktreesDir, request, approved, location, saveFingerp
 
   const { code, entry, message = messages[code] } = await checkWorktree(job, location);
   if (!entry && code !== "ORPHAN" && code !== "ALREADY_GONE") return result(job, code);
-  if (approved && approved.code !== code) return changed();
+  location.head = entry?.head ?? "";
+  if (approved && (approved.code !== code || approved.head !== location.head)) return changed();
   if (code === "ALREADY_GONE") return await unchanged() ? result(job, code) : changed();
   const unsafeLink = () => result(job, "UNSAFE_PATH", {
     message: "Worktree 内包含指向外部目录的符号链接或 Junction，已停止清理以防误删外部文件",
   });
-  if (!location.missing && await hasUnsafeLink(location.path)) return unsafeLink();
+  const internal = new Set();
+  if (!location.missing && await hasUnsafeLink(location.path, internal)) return unsafeLink();
   if (code === "DIRTY" && force !== true) return result(job, code, { message });
   if (code === "ORPHAN" && force !== true) {
     return result(job, code, {
@@ -260,7 +306,7 @@ async function clean(job, worktreesDir, request, approved, location, saveFingerp
   }
   if (code !== "ORPHAN") {
     if (!await unchanged()) return changed();
-    return removeRegistered(job, location, entry, force === true);
+    return removeRegistered(job, location, entry, force === true, internal, unchanged);
   }
   if (location.missing) return await unchanged() ? result(job, "ALREADY_GONE") : changed();
 
@@ -305,7 +351,7 @@ export function createWorktreeCleanup({ store, instanceId }) {
       (owner !== instanceId && isPidAlive(ownerPid(owner)));
   }
 
-  function issue(job, request, code, fingerprint) {
+  function issue(job, request, code, { fingerprint, head }) {
     const now = Date.now();
     for (const [key, ticket] of confirmations) {
       if (ticket.expires > now && confirmations.size < MAX_CONFIRMATIONS) break;
@@ -315,7 +361,7 @@ export function createWorktreeCleanup({ store, instanceId }) {
     confirmations.set(token, {
       jobId: job.jobId, jobSessionId: job.sessionId, sessionId: job.sessionId ? request.sessionId : "", scope: request.scope,
       whipCount: job.whipCount, origin: job.originRepoRoot,
-      code, fingerprint, expires: now + CONFIRMATION_TTL,
+      code, fingerprint, head, expires: now + CONFIRMATION_TTL,
     });
     return token;
   }
@@ -429,7 +475,7 @@ export function createWorktreeCleanup({ store, instanceId }) {
       }
       const saved = await finish(job, outcome);
       if (source === "app" && saved.requiresForce) {
-        saved.confirmation = issue(job, request, saved.code, location.fingerprint);
+        saved.confirmation = issue(job, request, saved.code, location);
       }
       return saved;
     } finally {

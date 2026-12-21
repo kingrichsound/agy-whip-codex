@@ -824,7 +824,7 @@ function updateClearHistoryButton() {
   if (running) hints.push(`${running} 条运行中，不能清除`);
   const title = clearingHistory ? "正在清空历史记录…" : cleanupPending() ? "正在清理 Worktree…" : scopePending ? "正在加载历史记录…"
     : hints.join("，") || "暂无历史记录";
-  el.btnClearHistory.disabled = clearingHistory || cleanupPending() || scopePending || !clearable;
+  el.btnClearHistory.disabled = clearingHistory || sendingWhip || cleanupPending() || scopePending || !clearable;
   el.btnClearHistory.title = title;
   el.clearHistoryHint.textContent = title;
   el.clearHistoryHint.hidden = scopePending || Boolean(clearable && !blockedByWorktree && !running);
@@ -2078,7 +2078,7 @@ function syncCleanupUi() {
   const detail = currentSnapshot?.selectedJob;
   const busy = detail && (detail.cleanupBusy || pendingCleanupJobs.has(detail.jobId));
   updateClearHistoryButton();
-  el.btnSendWhip.disabled = sendingWhip || cleanupPending();
+  el.btnSendWhip.disabled = sendingWhip || clearingHistory || cleanupPending();
   const confirming = cleanupState.phase === "confirm";
   el.btnCleanupWorktree.hidden = !detail || detail.jobId !== selectedJobId || detail.status === "running" ||
     !(detail.canCleanupWorktree === true || detail.cleanupBusy === true);

@@ -648,7 +648,7 @@ server.registerTool(
         "Optional one-off reasoning effort override; omit to use the user's saved default."
       ),
       service_tier: SERVICE_TIER_INPUT_SCHEMA.optional().describe(
-        "Optional one-off speed tier override (e.g. default, fast, priority, ultrafast, or auto/inherit to follow ~/.codex/config.toml); omit to use the user's saved default."
+        "Optional one-off speed tier override (e.g. standard/default, fast, priority, ultrafast, or auto/inherit to follow ~/.codex/config.toml); omit to use the user's saved default."
       ),
       developer_instructions: z
         .string()
@@ -762,7 +762,7 @@ server.registerTool(
       model: z.string().optional().describe("Optional model override for this rework turn."),
       reasoning_effort: EFFORT_SCHEMA.optional().describe("Optional effort override for this rework turn."),
       service_tier: SERVICE_TIER_INPUT_SCHEMA.optional().describe(
-        "Optional one-off speed tier override for this rework turn only (e.g. default, fast, priority, ultrafast, or auto/inherit to follow ~/.codex/config.toml). Does not change the job's baseline tier for later turns."
+        "Optional one-off speed tier override for this rework turn only (e.g. standard/default, fast, priority, ultrafast, or auto/inherit to follow ~/.codex/config.toml). Does not change the job's baseline tier for later turns."
       ),
       wait_seconds: z.number().min(0).max(50).optional().describe("Max seconds to wait synchronously (default 25)."),
     },

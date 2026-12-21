@@ -132,6 +132,7 @@ function resolveModelReasoningEffort(effort, modelPreset) {
 
 function resolveModelServiceTier(value, modelPreset) {
   const tier = normalizeServiceTier(value);
+  if (tier === "standard") return "default";
   if (!tier || tier === "default") return tier;
   const tiers = modelPreset?.serviceTiers;
   if (Array.isArray(tiers)) {

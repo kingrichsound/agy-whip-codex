@@ -424,6 +424,7 @@ function showToast(node: HTMLElement, msg: string, isErr = false) {
 function normalizeServiceTier(value?: string): string {
   if (typeof value !== "string") return "";
   const cleaned = value.trim().toLowerCase();
+  if (cleaned === "standard") return "default";
   return !cleaned || cleaned === "auto" || cleaned === "inherit" ? "" : cleaned;
 }
 

@@ -92,6 +92,7 @@ function normalizeServiceTier(value) {
   if (typeof value !== "string") return "";
   const cleaned = value.trim().toLowerCase();
   if (!cleaned || cleaned === "auto" || cleaned === "inherit") return "";
+  if (cleaned === "standard") return "default";
   return SERVICE_TIER_SLUG_RE.test(cleaned) ? cleaned : "";
 }
 
@@ -132,7 +133,6 @@ function resolveModelReasoningEffort(effort, modelPreset) {
 
 function resolveModelServiceTier(value, modelPreset) {
   const tier = normalizeServiceTier(value);
-  if (tier === "standard") return "default";
   if (!tier || tier === "default") return tier;
   const tiers = modelPreset?.serviceTiers;
   if (Array.isArray(tiers)) {

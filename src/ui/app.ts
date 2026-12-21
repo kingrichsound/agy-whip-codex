@@ -118,6 +118,7 @@ interface JobDetail extends JobSummary {
   diffText?: string;
   changedFiles?: ChangedFile[];
   isLiveWorktreeDiff?: boolean;
+  persistedDiffVersion?: string;
 }
 
 interface CleanupResult {

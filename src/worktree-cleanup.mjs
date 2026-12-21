@@ -43,9 +43,16 @@ function result({ jobId, whipCount }, code, extra = {}) {
   };
 }
 
+function foldCase(value) {
+  return process.platform === "win32" ? value.toLowerCase() : value;
+}
+
 function samePath(a, b) {
-  const normalize = (p) => process.platform === "win32" ? path.normalize(p).toLowerCase() : path.normalize(p);
-  return normalize(a) === normalize(b);
+  return foldCase(path.normalize(a)) === foldCase(path.normalize(b));
+}
+
+function samePointer(a, b) {
+  return a && b ? samePath(a, b) : a === b;
 }
 
 function validLocation(job, worktreesDir) {
@@ -203,11 +210,11 @@ async function verifiedPointer(job, location, origin, entry) {
   if (!gitDir) return false;
   const common = origin === "valid"
     ? (await git(job.originRepoRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).replace(/\r?\n$/, "")
-    : path.join(job.originRepoRoot, ".git");
+    : job.originGitCommonDir || path.join(job.originRepoRoot, ".git");
   if (!samePath(path.dirname(gitDir), path.join(common, "worktrees"))) return false;
   // Git 在同名管理目录已占用时会给任务 ID 附加数字。
-  const id = path.basename(gitDir);
-  if (!id.startsWith(job.jobId) || !/^\d*$/.test(id.slice(job.jobId.length))) return false;
+  const id = foldCase(path.basename(gitDir));
+  if (!id.startsWith(foldCase(job.jobId)) || !/^\d*$/.test(id.slice(job.jobId.length))) return false;
   if (entry) {
     // 注册路径相同也可能已换成另一个工作树的指针，复核管理目录的反向引用。
     const backlink = path.join(gitDir, "gitdir");
@@ -312,14 +319,15 @@ async function clean(job, worktreesDir, request, approved, location, saveFingerp
         (approved && approved.expires <= Date.now())) return false;
     if (current.missing) return true;
     const pointer = await worktreePointer(current);
-    return pointer === location.gitDir || (location.removalStarted && pointer === undefined);
+    return samePointer(pointer, location.gitDir) || (location.removalStarted && pointer === undefined);
   }
 
   const { code, entry, risk, message = messages[code] } = await checkWorktree(job, location);
   if (!entry && code !== "ORPHAN" && code !== "ALREADY_GONE") return result(job, code);
   location.head = entry?.head ?? "";
   location.risk = risk;
-  if (approved && (approved.code !== code || approved.head !== location.head || approved.risk !== risk)) return changed();
+  if (approved && (approved.code !== code || approved.head !== location.head || approved.risk !== risk ||
+      !samePointer(approved.gitDir, location.gitDir ?? ""))) return changed();
   if (code === "ALREADY_GONE") return await unchanged() ? result(job, code) : changed();
   const unsafeLink = () => result(job, "UNSAFE_PATH", {
     message: "Worktree 内包含指向外部目录的符号链接或 Junction，已停止清理以防误删外部文件",
@@ -385,7 +393,7 @@ export function createWorktreeCleanup({ store, instanceId }) {
       (owner !== instanceId && isPidAlive(ownerPid(owner)));
   }
 
-  function issue(job, request, code, { fingerprint, head, risk }) {
+  function issue(job, request, code, { fingerprint, head, risk, gitDir }) {
     const now = Date.now();
     for (const [key, ticket] of confirmations) {
       if (ticket.expires > now && confirmations.size < MAX_CONFIRMATIONS) break;
@@ -395,7 +403,7 @@ export function createWorktreeCleanup({ store, instanceId }) {
     confirmations.set(token, {
       jobId: job.jobId, jobSessionId: job.sessionId, sessionId: job.sessionId ? request.sessionId : "", scope: request.scope,
       whipCount: job.whipCount, origin: job.originRepoRoot,
-      code, fingerprint, head, risk, expires: now + CONFIRMATION_TTL,
+      code, fingerprint, head, risk, gitDir: gitDir ?? "", expires: now + CONFIRMATION_TTL,
     });
     return token;
   }
@@ -433,24 +441,23 @@ export function createWorktreeCleanup({ store, instanceId }) {
     return failure;
   }
 
-  async function keepFingerprint(job, location) {
-    if (!location?.removalStarted && !job.worktreeCleanupVerifiedFingerprint) return false;
+  async function keepFingerprint(job, location, hadFingerprint) {
+    if (!location?.removalStarted) return hadFingerprint;
     try {
       const current = await inspectLocation(job, store.WORKTREES_DIR);
-      const fingerprint = location?.removalStarted ? location.fingerprint : job.worktreeCleanupVerifiedFingerprint;
-      if (!current || current.missing || current.fingerprint !== fingerprint) return false;
+      if (!current || current.missing || current.fingerprint !== location.fingerprint) return false;
       const pointer = await worktreePointer(current);
       if (pointer === undefined) return true;
       // .git 仍在时，只有失去注册的残留需要指纹。完好的工作树和外来指针都不保留。
-      if (!pointer || pointer !== location?.gitDir || location.risk === "orphan") return false;
-      return location.risk === "partial" || (location.removalStarted && !await registration(job, current));
+      if (!pointer || !samePointer(pointer, location.gitDir) || location.risk === "orphan") return false;
+      return location.risk === "partial" || !await registration(job, current);
     } catch {
       return true; // 无法确认删除进度，下次仍需重新核对目录及 .git 身份。
     }
   }
 
-  async function finish(job, outcome, location) {
-    const keep = !outcome.ok && await keepFingerprint(job, location);
+  async function finish(job, outcome, location, hadFingerprint) {
+    const keep = !outcome.ok && await keepFingerprint(job, location, hadFingerprint);
     for (let attempt = 0; ; attempt++) {
       try {
         let owned = false;
@@ -516,6 +523,7 @@ export function createWorktreeCleanup({ store, instanceId }) {
       }
       if (!job) return rejection;
 
+      const hadFingerprint = Boolean(job.worktreeCleanupVerifiedFingerprint);
       let outcome;
       let location;
       try {
@@ -524,7 +532,7 @@ export function createWorktreeCleanup({ store, instanceId }) {
       } catch (error) {
         outcome = result(job, error.cmd ? "GIT_FAILED" : "IO_FAILED");
       }
-      const saved = await finish(job, outcome, location);
+      const saved = await finish(job, outcome, location, hadFingerprint);
       if (source === "app" && saved.requiresForce) {
         saved.confirmation = issue(job, request, saved.code, location);
       }

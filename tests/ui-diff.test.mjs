@@ -24,7 +24,23 @@ test("manual refresh survives unchanged polls only until the persisted diff chan
   }
 });
 
-test("the first poll after an initial live diff only establishes the baseline", () => {
+test("a live refresh in a new whip yields to the first changed persisted diff", () => {
+  const previous = nextDiffState(null, { ...snapshot, persistedDiffVersion: "v1" });
+  const refreshed = nextDiffState(previous, { ...live, whipCount: 2, persistedDiffVersion: "v1" });
+  const poll = { ...snapshot, whipCount: 2, diffText: "updated", persistedDiffVersion: "v2" };
+  assert.equal(nextDiffState(refreshed, poll).live, false);
+});
+
+test("a live refresh sees persisted updates before polling and survives unchanged polls", () => {
+  const previous = nextDiffState(null, { ...snapshot, persistedDiffVersion: "v1" });
+  const refreshed = nextDiffState(previous, { ...live, persistedDiffVersion: "v2" });
+  const poll = { ...snapshot, diffText: "updated", persistedDiffVersion: "v2" };
+  const polled = nextDiffState(refreshed, poll);
+  assert.equal(polled.live, true);
+  assert.equal(nextDiffState(polled, { ...poll, persistedDiffVersion: "v3" }).live, false);
+});
+
+test("without a version the first poll after an initial live diff only establishes the baseline", () => {
   const refreshed = nextDiffState(null, live);
   const first = nextDiffState(refreshed, snapshot);
   assert.equal(first.live, true);

@@ -463,6 +463,9 @@ async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId,
       diffText: liveWorktreeDiff ? liveWorktreeDiff.diffText : target.diffText,
       changedFiles: liveWorktreeDiff ? liveWorktreeDiff.changedFiles : target.changedFiles || [],
       isLiveWorktreeDiff: Boolean(liveWorktreeDiff),
+      persistedDiffVersion: crypto.createHash("sha1")
+        .update(JSON.stringify([target.diffText ?? "", target.diffStat ?? "", target.changedFiles || []]))
+        .digest("hex").slice(0, 16),
     };
   }
 

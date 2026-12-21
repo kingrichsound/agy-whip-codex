@@ -68,9 +68,15 @@ async function prepareWorktree(job, { worktreesDir, onEvent, onPersist, isCancel
   if (!top) return skip("已跳过独立 worktree（当前目录不是 Git 工作区）");
   if (typeof job.jobId !== "string" || !/^[a-zA-Z0-9_-]+$/.test(job.jobId)) throw new Error("Invalid job ID.");
 
+  const originRepoRoot = path.resolve(top.trim());
+  const common = await runGit(originRepoRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  if (cancelled()) return;
   fs.mkdirSync(worktreesDir, { recursive: true });
-  const previous = { originRepoRoot: job.originRepoRoot, worktreePath: job.worktreePath };
-  job.originRepoRoot = path.resolve(top.trim());
+  const previous = {
+    originRepoRoot: job.originRepoRoot, originGitCommonDir: job.originGitCommonDir, worktreePath: job.worktreePath,
+  };
+  job.originRepoRoot = originRepoRoot;
+  job.originGitCommonDir = common ? path.resolve(common.trim()) : undefined;
   job.worktreePath = path.join(worktreesDir, job.jobId);
   job.worktreePreparing = true;
   // Record the path before Git runs so a partial checkout can be cleaned up.

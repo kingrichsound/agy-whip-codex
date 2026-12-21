@@ -7,8 +7,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { gitEnvironment } from "../src/codex-runtime.mjs";
-import { createJobStore } from "../src/job-store.mjs";
+import { gitEnvironment, prepareWorktree } from "../src/codex-runtime.mjs";
+import { createJobStore, summarizeJob } from "../src/job-store.mjs";
 import { createWorktreeCleanup } from "../src/worktree-cleanup.mjs";
 
 function git(cwd, ...args) {
@@ -138,6 +138,36 @@ test("worktree path comparison folds drive and directory case only on Windows", 
   assert.equal((await cleanup()).code, process.platform === "win32" ? "REMOVED" : "INVALID_LOCATION");
 });
 
+test("worktree administration names ignore case only on Windows", async (t) => {
+  const { tree, cleanup } = await fixture(t);
+  await fs.writeFile(path.join(tree, "new"), "dirty");
+  const app = { source: "app", scope: "all", whipCount: 0 };
+  const check = await cleanup(app);
+  assert.equal(check.code, "DIRTY");
+  const file = path.join(tree, ".git");
+  const pointer = await fs.readFile(file, "utf8");
+  await fs.unlink(file);
+  await fs.writeFile(file, pointer.trimEnd().replace(/job$/, "JOB") + "\n");
+  const result = await cleanup({ ...app, force: true, confirmation: check.confirmation });
+  assert.equal(result.code, process.platform === "win32" ? "REMOVED" : "UNVERIFIED_WORKTREE");
+});
+
+test("cleanup recognizes an orphan after both the linked checkout and main repository move", async (t) => {
+  const { origin, tree, store, update, cleanup } = await fixture(t);
+  const child = { jobId: "child", cwd: tree, status: "running", events: [] };
+  await prepareWorktree(child, { worktreesDir: store.WORKTREES_DIR });
+  update((jobs) => jobs.push({ ...child, status: "completed" }));
+  const saved = store.loadJobs().find((job) => job.jobId === child.jobId);
+  assert.equal(saved.originRepoRoot, tree);
+  assert.equal(saved.originGitCommonDir, path.join(origin, ".git"));
+  assert.ok(!Object.hasOwn(summarizeJob(saved), "originGitCommonDir"));
+  await fs.rename(tree, tree + "-moved");
+  await fs.rename(origin, origin + "-moved");
+  assert.equal((await cleanup({ jobId: child.jobId })).code, "ORPHAN");
+  assert.equal((await cleanup({ jobId: child.jobId, force: true })).code, "ORPHAN_REMOVED");
+  await assert.rejects(fs.lstat(child.worktreePath), { code: "ENOENT" });
+});
+
 test("file links and links to internal directories allow cleanup", async (t) => {
   const { tree, cleanup } = await fixture(t);
   const child = path.join(tree, "child");
@@ -207,6 +237,20 @@ test("an orphan removal failure with its pointer intact clears verification", as
   assert.equal(store.loadJobs()[0].worktreeCleanupVerifiedFingerprint, undefined);
 });
 
+test("a failed final check before removal drops a newly saved fingerprint", async (t) => {
+  const { tree, store, cleanup } = await fixture(t);
+  const { lstat } = fs;
+  t.mock.method(fs, "lstat", async (file, options) => {
+    if (file === tree && store.loadJobs()[0].worktreeCleanupVerifiedFingerprint) {
+      throw Object.assign(new Error("transient"), { code: "EIO" });
+    }
+    return lstat(file, options);
+  });
+  assert.equal((await cleanup()).code, "IO_FAILED");
+  assert.equal(store.loadJobs()[0].worktreeCleanupVerifiedFingerprint, undefined);
+  assert.ok((await lstat(tree)).isDirectory());
+});
+
 test("orphan cleanup persists identity before losing .git and retries transient errors", async (t) => {
   const { tree, origin, store, cleanup } = await fixture(t);
   await fs.rename(origin, origin + "-moved");
@@ -255,17 +299,51 @@ for (const state of ["registered", "pruned", "orphaned"]) {
   });
 }
 
-test("a verified orphan pointer survives a confirmation round after losing registration", async (t) => {
-  const { tree, origin, saveFingerprint, cleanup } = await fixture(t);
+async function partialRemoval(t) {
+  const setup = await fixture(t);
+  const { tree, origin, saveFingerprint } = setup;
   await saveFingerprint();
   const pointer = await fs.readFile(path.join(tree, ".git"));
   await fs.unlink(path.join(tree, ".git"));
   git(origin, "worktree", "prune", "--expire=now");
   await fs.writeFile(path.join(tree, ".git"), pointer);
+  return setup;
+}
+
+test("a verified orphan pointer survives transient checks and confirmation after losing registration", async (t) => {
+  const { origin, tree, store, cleanup } = await partialRemoval(t);
+  const fingerprint = store.loadJobs()[0].worktreeCleanupVerifiedFingerprint;
+  assert.ok(fingerprint);
+  for (const [target, code] of [[origin, "ORIGIN_UNKNOWN"], [tree, "IO_FAILED"]]) {
+    const { lstat } = fs;
+    const mock = t.mock.method(fs, "lstat", async (file, options) => {
+      if (file === target) {
+        mock.mock.restore();
+        throw Object.assign(new Error("transient"), { code: "EIO" });
+      }
+      return lstat(file, options);
+    });
+    assert.equal((await cleanup()).code, code);
+    assert.equal(store.loadJobs()[0].worktreeCleanupVerifiedFingerprint, fingerprint);
+  }
   const app = { source: "app", scope: "all", whipCount: 0 };
   const check = await cleanup(app);
   assert.equal(check.code, "ORPHAN");
   assert.equal((await cleanup({ ...app, force: true, confirmation: check.confirmation })).code, "ORPHAN_REMOVED");
+});
+
+test("a different pruned worktree pointer invalidates an orphan confirmation", async (t) => {
+  const { root, origin, tree, cleanup } = await partialRemoval(t);
+  const other = path.join(root, "job1");
+  git(origin, "worktree", "add", "-q", "--detach", other);
+  const pointer = await fs.readFile(path.join(other, ".git"));
+  git(origin, "worktree", "remove", other);
+  const app = { source: "app", scope: "all", whipCount: 0 };
+  const check = await cleanup(app);
+  assert.equal(check.code, "ORPHAN");
+  await fs.writeFile(path.join(tree, ".git"), pointer);
+  assert.equal((await cleanup({ ...app, force: true, confirmation: check.confirmation })).code, "STALE_CONFIRMATION");
+  assert.deepEqual(await fs.readFile(path.join(tree, ".git")), pointer);
 });
 
 for (const registered of [true, false]) {

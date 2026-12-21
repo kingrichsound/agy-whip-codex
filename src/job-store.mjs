@@ -361,6 +361,7 @@ function sanitizeJob(raw) {
     developerInstructions: typeof raw.developerInstructions === "string" ? raw.developerInstructions : undefined,
     worktreePath: typeof raw.worktreePath === "string" ? raw.worktreePath : undefined,
     originRepoRoot: typeof raw.originRepoRoot === "string" ? raw.originRepoRoot : undefined,
+    originGitCommonDir: typeof raw.originGitCommonDir === "string" ? raw.originGitCommonDir : undefined,
     worktreeBase: typeof raw.worktreeBase === "string" ? raw.worktreeBase : undefined,
     worktreePreparing: raw.worktreePreparing === true,
     worktreeCleanupOwner: typeof raw.worktreeCleanupOwner === "string" ? raw.worktreeCleanupOwner : undefined,

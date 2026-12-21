@@ -1225,7 +1225,7 @@ function renderSnapshot(snap: Snapshot) {
 }
 
 function renderJobDiff(detail: JobDetail) {
-  const key = `${detail.jobId}:${detail.whipCount}`;
+  const key = `${detail.jobId}:${detail.whipCount}:${detail.status}`;
   if (!detail.isLiveWorktreeDiff && liveDiffJobKey === key && detail.workspace?.kind !== "cleaned") return;
   liveDiffJobKey = detail.isLiveWorktreeDiff ? key : null;
 

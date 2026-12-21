@@ -1,6 +1,7 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 import { z } from "zod";
 import { DIFF_TRUNCATION_PREFIX, fileStatusClass, LIVE_DIFF_HEADER, renderDiff } from "./diff.ts";
+import { nextDiffState } from "./diff-state.ts";
 import { escapeHtml } from "./html.ts";
 import { setRichText } from "./markdown.ts";
 
@@ -261,7 +262,7 @@ let activeTab: DetailTab = "events";
 let renderedPrompts: RenderedTurns | null = null;
 let renderedResponses: RenderedTurns | null = null;
 let renderedDiff: { prefix: string; text?: string; stat?: string } | null = null;
-let liveDiffJobKey: string | null = null;
+let diffState: ReturnType<typeof nextDiffState> | null = null;
 let renderedBoardSignature: string | null = null;
 let promptScrollTop = 0;
 let responseScrollTop = 0;
@@ -1225,9 +1226,8 @@ function renderSnapshot(snap: Snapshot) {
 }
 
 function renderJobDiff(detail: JobDetail) {
-  const key = `${detail.jobId}:${detail.whipCount}:${detail.status}`;
-  if (!detail.isLiveWorktreeDiff && liveDiffJobKey === key && detail.workspace?.kind !== "cleaned") return;
-  liveDiffJobKey = detail.isLiveWorktreeDiff ? key : null;
+  diffState = nextDiffState(diffState, detail);
+  if (diffState.live && !detail.isLiveWorktreeDiff) return;
 
   const files = detail.changedFiles || [];
   const filesHtml = files.map((f) =>
@@ -1273,7 +1273,7 @@ function renderJobDiff(detail: JobDetail) {
 }
 
 function resetDetailContent() {
-  liveDiffJobKey = null;
+  diffState = null;
   renderedPrompts = renderedResponses = renderedDiff = null;
   el.diffNotice.hidden = true;
   promptScrollTop = responseScrollTop = diffScrollTop = diffScrollLeft = 0;

@@ -120,7 +120,7 @@ async function hasUnsafeLink(root, internal = new Set()) {
           });
           if (stat?.isDirectory()) {
             const actual = await fs.realpath(link);
-            if (!containsPath(root, actual) || containsPath(actual, dir)) return true;
+            if (!containsPath(root, actual) || (process.platform === "win32" && containsPath(actual, dir))) return true;
             internal.add(link);
           }
         } catch { return true; }
@@ -181,24 +181,40 @@ async function registration(job, location) {
     const registeredPath = first.slice("worktree ".length);
     if (samePath(registeredPath, location.path) || samePath(registeredPath, job.worktreePath)) {
       const head = fields.find((field) => field.startsWith("HEAD "))?.slice(5) ?? "";
-      return { path: registeredPath, head, locked: fields.some((field) => field === "locked" || field.startsWith("locked ")) };
+      const locked = fields.some((field) => field === "locked" || field.startsWith("locked "));
+      return { path: registeredPath, head: /^0+$/.test(head) ? "" : head, locked };
     }
   }
   return null;
 }
 
-async function verifiedOrphan(location, jobId) {
+// 缺失和存在但不合法的 .git 必须区分，指纹只能替代缺失的标记。
+async function worktreePointer(location) {
   const file = path.join(location.path, ".git");
   const stat = await lstatIfPresent(file);
-  if (!stat?.isFile() || stat.size > 65536n) return false;
+  if (!stat) return undefined;
+  if (!stat.isFile() || stat.size > 65536n) return null;
   const pointer = /^gitdir: ([^\r\n\0]+)\r?\n?$/.exec(await fs.readFile(file, "utf8"));
-  if (!pointer) return false;
-  const gitDir = path.resolve(location.path, pointer[1]);
+  return pointer ? path.resolve(location.path, pointer[1]) : null;
+}
+
+async function verifiedPointer(job, location, origin, entry) {
+  const gitDir = location.gitDir;
+  if (!gitDir) return false;
+  const common = origin === "valid"
+    ? (await git(job.originRepoRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).replace(/\r?\n$/, "")
+    : path.join(job.originRepoRoot, ".git");
+  if (!samePath(path.dirname(gitDir), path.join(common, "worktrees"))) return false;
   // Git 在同名管理目录已占用时会给任务 ID 附加数字。
   const id = path.basename(gitDir);
-  if (path.basename(path.dirname(gitDir)) !== "worktrees" || !id.startsWith(jobId) ||
-      !/^\d*$/.test(id.slice(jobId.length))) return false;
-  // 原工作区也可能是 linked worktree。只要管理目录还在，就不能假设共享仓库已经失效。
+  if (!id.startsWith(job.jobId) || !/^\d*$/.test(id.slice(job.jobId.length))) return false;
+  if (entry) {
+    // 注册路径相同也可能已换成另一个工作树的指针，复核管理目录的反向引用。
+    const backlink = path.join(gitDir, "gitdir");
+    if (!(await lstatIfPresent(backlink))?.isFile()) return false;
+    const target = (await fs.readFile(backlink, "utf8")).replace(/\r?\n$/, "");
+    return samePath(path.resolve(gitDir, target), path.join(location.path, ".git"));
+  }
   try {
     return !(await lstatIfPresent(gitDir));
   } catch (error) {
@@ -207,12 +223,23 @@ async function verifiedOrphan(location, jobId) {
   }
 }
 
+async function resolveHead(cwd) {
+  try {
+    return (await git(cwd, ["rev-parse", "--verify", "-q", "HEAD"])).trim();
+  } catch (error) {
+    if (error.code === 1 && !error.killed && !error.stdout && !error.stderr) return "";
+    throw error;
+  }
+}
+
 async function hasUnmergedHead(job, head) {
   if (head === job.worktreeBase) return false;
   // 只查本地分支，排除 git branch 输出中的 detached HEAD 伪条目。
   if (await git(job.originRepoRoot, ["for-each-ref", "--count=1", "--contains", head, "refs/heads"])) return false;
+  const originHead = await resolveHead(job.originRepoRoot);
+  if (!originHead) return true;
   try {
-    await git(job.originRepoRoot, ["merge-base", "--is-ancestor", head, "HEAD"]);
+    await git(job.originRepoRoot, ["merge-base", "--is-ancestor", head, originHead]);
     return false;
   } catch (error) {
     if (error.code === 1) return true;
@@ -224,26 +251,28 @@ async function checkWorktree(job, location) {
   const verified = !location.missing && location.fingerprint === job.worktreeCleanupVerifiedFingerprint;
   const origin = await probeOrigin(job.originRepoRoot);
   if (origin === "unknown") return { code: "ORIGIN_UNKNOWN" };
-  if (origin === "orphaned") {
-    if (!location.missing && !verified && !await verifiedOrphan(location, job.jobId)) return { code: "UNVERIFIED_WORKTREE" };
-    return { code: "ORPHAN" };
-  }
-
-  const entry = await registration(job, location);
+  const entry = origin === "valid" ? await registration(job, location) : null;
   if (entry?.locked) return { code: "GIT_LOCKED" };
-  if (verified && (!entry || !await lstatIfPresent(path.join(location.path, ".git")))) {
-    return { code: "ORPHAN", entry, message: "上次清理未完成，强制清理将永久删除 Worktree 目录及其剩余内容" };
+  if (!location.missing) {
+    location.gitDir = await worktreePointer(location);
+    const trusted = location.gitDir === undefined ? verified : await verifiedPointer(job, location, origin, entry);
+    if (!trusted) return { code: "UNVERIFIED_WORKTREE" };
+    if (verified && (location.gitDir === undefined || (!entry && origin === "valid"))) {
+      return { code: "ORPHAN", risk: "partial", entry, message: "上次清理未完成，强制清理将永久删除 Worktree 目录及其剩余内容" };
+    }
   }
+  if (origin === "orphaned") return { code: "ORPHAN", risk: location.missing ? "missing" : "orphan" };
   if (!entry) return { code: location.missing ? "ALREADY_GONE" : "UNVERIFIED_WORKTREE" };
   const status = location.missing ? "" : await git(location.path,
     ["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignore-submodules=none"]);
-  if (!location.missing) entry.head = (await git(location.path, ["rev-parse", "HEAD"])).trim();
+  if (!location.missing) entry.head = await resolveHead(location.path);
   if (entry.head && await hasUnmergedHead(job, entry.head)) {
     const changes = status.length ? "，并丢弃未提交的改动或未跟踪的文件" : "";
-    return { code: "DIRTY", entry, message: `Worktree 存在未合并提交，强制清理将永久丢失这些提交${changes}` };
+    return { code: "DIRTY", risk: status.length ? "unmerged+uncommitted" : "unmerged",
+      entry, message: `Worktree 存在未合并提交，强制清理将永久丢失这些提交${changes}` };
   }
   if (location.missing) return { code: "REGISTERED_MISSING", entry };
-  return { code: status.length ? "DIRTY" : "CLEAN", entry };
+  return status.length ? { code: "DIRTY", risk: "uncommitted", entry } : { code: "CLEAN", entry };
 }
 
 async function removeRegistered(job, location, entry, force, internal, unchanged) {
@@ -279,14 +308,18 @@ async function clean(job, worktreesDir, request, approved, location, saveFingerp
   // 异步探测期间即使原先缺失的目录也可能重新出现，摘除关联前同样要复核。
   async function unchanged() {
     const current = await inspectLocation(job, worktreesDir);
-    return current && current.fingerprint === location.fingerprint && samePath(current.path, location.path) &&
-      (!approved || approved.expires > Date.now());
+    if (!current || current.fingerprint !== location.fingerprint || !samePath(current.path, location.path) ||
+        (approved && approved.expires <= Date.now())) return false;
+    if (current.missing) return true;
+    const pointer = await worktreePointer(current);
+    return pointer === location.gitDir || (location.removalStarted && pointer === undefined);
   }
 
-  const { code, entry, message = messages[code] } = await checkWorktree(job, location);
+  const { code, entry, risk, message = messages[code] } = await checkWorktree(job, location);
   if (!entry && code !== "ORPHAN" && code !== "ALREADY_GONE") return result(job, code);
   location.head = entry?.head ?? "";
-  if (approved && (approved.code !== code || approved.head !== location.head)) return changed();
+  location.risk = risk;
+  if (approved && (approved.code !== code || approved.head !== location.head || approved.risk !== risk)) return changed();
   if (code === "ALREADY_GONE") return await unchanged() ? result(job, code) : changed();
   const unsafeLink = () => result(job, "UNSAFE_PATH", {
     message: "Worktree 内包含指向外部目录的符号链接或 Junction，已停止清理以防误删外部文件",
@@ -304,16 +337,17 @@ async function clean(job, worktreesDir, request, approved, location, saveFingerp
     const failure = saveFingerprint(job, location.fingerprint);
     if (failure) return failure;
   }
+  if (!await unchanged()) return changed();
+  location.removalStarted = !location.missing;
   if (code !== "ORPHAN") {
-    if (!await unchanged()) return changed();
     return removeRegistered(job, location, entry, force === true, internal, unchanged);
   }
-  if (location.missing) return await unchanged() ? result(job, "ALREADY_GONE") : changed();
+  if (location.missing) return result(job, "ALREADY_GONE");
 
   // 只有已验证的孤儿目录能走递归删除。Windows 短暂占用时，每次重试都重新核对目录身份。
   for (let attempt = 0; ; attempt++) {
-    if (!await unchanged()) return changed();
     if (attempt > 0) {
+      if (!await unchanged()) return changed();
       if (await hasUnsafeLink(location.path)) return unsafeLink();
       if (!await unchanged()) return changed();
     }
@@ -351,7 +385,7 @@ export function createWorktreeCleanup({ store, instanceId }) {
       (owner !== instanceId && isPidAlive(ownerPid(owner)));
   }
 
-  function issue(job, request, code, { fingerprint, head }) {
+  function issue(job, request, code, { fingerprint, head, risk }) {
     const now = Date.now();
     for (const [key, ticket] of confirmations) {
       if (ticket.expires > now && confirmations.size < MAX_CONFIRMATIONS) break;
@@ -361,7 +395,7 @@ export function createWorktreeCleanup({ store, instanceId }) {
     confirmations.set(token, {
       jobId: job.jobId, jobSessionId: job.sessionId, sessionId: job.sessionId ? request.sessionId : "", scope: request.scope,
       whipCount: job.whipCount, origin: job.originRepoRoot,
-      code, fingerprint, head, expires: now + CONFIRMATION_TTL,
+      code, fingerprint, head, risk, expires: now + CONFIRMATION_TTL,
     });
     return token;
   }
@@ -399,7 +433,24 @@ export function createWorktreeCleanup({ store, instanceId }) {
     return failure;
   }
 
-  async function finish(job, outcome) {
+  async function keepFingerprint(job, location) {
+    if (!location?.removalStarted && !job.worktreeCleanupVerifiedFingerprint) return false;
+    try {
+      const current = await inspectLocation(job, store.WORKTREES_DIR);
+      const fingerprint = location?.removalStarted ? location.fingerprint : job.worktreeCleanupVerifiedFingerprint;
+      if (!current || current.missing || current.fingerprint !== fingerprint) return false;
+      const pointer = await worktreePointer(current);
+      if (pointer === undefined) return true;
+      // .git 仍在时，只有失去注册的残留需要指纹。完好的工作树和外来指针都不保留。
+      if (!pointer || pointer !== location?.gitDir || location.risk === "orphan") return false;
+      return location.risk === "partial" || (location.removalStarted && !await registration(job, current));
+    } catch {
+      return true; // 无法确认删除进度，下次仍需重新核对目录及 .git 身份。
+    }
+  }
+
+  async function finish(job, outcome, location) {
+    const keep = !outcome.ok && await keepFingerprint(job, location);
     for (let attempt = 0; ; attempt++) {
       try {
         let owned = false;
@@ -408,9 +459,9 @@ export function createWorktreeCleanup({ store, instanceId }) {
           if (target?.worktreeCleanupOwner !== instanceId) return;
           owned = true;
           delete target.worktreeCleanupOwner;
+          if (!keep) delete target.worktreeCleanupVerifiedFingerprint;
           if (outcome.ok) {
             delete target.worktreePath;
-            delete target.worktreeCleanupVerifiedFingerprint;
             target.worktreePreparing = false;
             addJobEvent(target, "worktree", outcome.message);
           }
@@ -473,7 +524,7 @@ export function createWorktreeCleanup({ store, instanceId }) {
       } catch (error) {
         outcome = result(job, error.cmd ? "GIT_FAILED" : "IO_FAILED");
       }
-      const saved = await finish(job, outcome);
+      const saved = await finish(job, outcome, location);
       if (source === "app" && saved.requiresForce) {
         saved.confirmation = issue(job, request, saved.code, location);
       }

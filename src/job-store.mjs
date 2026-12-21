@@ -364,6 +364,8 @@ function sanitizeJob(raw) {
     worktreeBase: typeof raw.worktreeBase === "string" ? raw.worktreeBase : undefined,
     worktreePreparing: raw.worktreePreparing === true,
     worktreeCleanupOwner: typeof raw.worktreeCleanupOwner === "string" ? raw.worktreeCleanupOwner : undefined,
+    worktreeCleanupVerifiedFingerprint: typeof raw.worktreeCleanupVerifiedFingerprint === "string" &&
+      raw.worktreeCleanupVerifiedFingerprint.length <= 128 ? raw.worktreeCleanupVerifiedFingerprint : undefined,
     ownerInstanceId: typeof raw.ownerInstanceId === "string" ? raw.ownerInstanceId : undefined,
     threadId: typeof raw.threadId === "string" ? raw.threadId : undefined,
     activeTurnId: undefined,

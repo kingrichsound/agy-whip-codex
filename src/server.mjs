@@ -1059,7 +1059,7 @@ function withDragonSpeakContent(text, sessionId) {
 }
 
 server.registerTool("codex_worktree_cleanup", {
-  description: "Remove a terminal job's detached Git worktree after integration. Use force only with explicit user authorization to discard uncommitted changes or remove an orphaned worktree.",
+  description: "Remove a terminal job's detached Git worktree after integration. Use force only with explicit user authorization to discard changes, lose unmerged commits or remove an orphaned worktree.",
   inputSchema: {
     job_id: z.string().min(1),
     session_id: SESSION_ID_SCHEMA,
@@ -1069,6 +1069,7 @@ server.registerTool("codex_worktree_cleanup", {
   const sid = jobMutationSessionId(session_id, extra);
   if (sid === null) return jobNotFound(job_id);
   const res = await cleanupJobWorktree({ source: "model", jobId: job_id, sessionId: sid, force });
+  if (res.code === "NO_WORKTREE") return { ...textResult(res.message), isError: false };
   return res.code === "NOT_FOUND" ? jobNotFound(job_id) : textResult(res.message, !res.ok);
 });
 
@@ -1387,9 +1388,12 @@ server.registerTool("app_cleanup_worktree", {
     whipCount: args.whip_count, force: args.force, confirmation: args.confirmation,
   });
   if (res.code === "NOT_FOUND") return jobNotFound(args.job_id);
+  // 无归属历史任务不应让传输层 sessionId 改变侧栏当前绑定的会话。
+  const allJobs = reconcileIfNeeded();
+  const snapshotSid = scope === "all" && !allJobs.find((job) => job.jobId === args.job_id)?.sessionId ? undefined : sid;
   return {
     ...textResult(res.message, !res.ok),
-    structuredContent: { ...await buildAppSnapshot(args.job_id, false, scope, sid), cleanup: res },
+    structuredContent: { ...await buildAppSnapshot(args.job_id, false, scope, snapshotSid, { allJobs }), cleanup: res },
   };
 });
 

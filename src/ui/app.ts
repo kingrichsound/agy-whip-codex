@@ -261,6 +261,7 @@ let activeTab: DetailTab = "events";
 let renderedPrompts: RenderedTurns | null = null;
 let renderedResponses: RenderedTurns | null = null;
 let renderedDiff: { prefix: string; text?: string; stat?: string } | null = null;
+let liveDiffJobKey: string | null = null;
 let renderedBoardSignature: string | null = null;
 let promptScrollTop = 0;
 let responseScrollTop = 0;
@@ -284,6 +285,7 @@ let scopePending = true;
 let pendingMutations = 0;
 let pendingDetailRefresh = false;
 let clearingHistory = false;
+let sendingWhip = false;
 let cleanupState: CleanupState = { phase: "idle" };
 let cleanupSeq = 0;
 const pendingCleanupJobs = new Set<string>();
@@ -439,13 +441,18 @@ function statusLabel(status: JobStatus): string {
   }
 }
 
+const toastTimers = new WeakMap<HTMLElement, ReturnType<typeof setTimeout>>();
+
 function showToast(node: HTMLElement, msg: string, isErr = false) {
+  clearTimeout(toastTimers.get(node));
+  toastTimers.delete(node);
   node.textContent = msg;
   node.classList.toggle("err", isErr);
   if (msg) {
-    window.setTimeout(() => {
+    toastTimers.set(node, setTimeout(() => {
+      toastTimers.delete(node);
       if (node.textContent === msg) node.textContent = "";
-    }, 3200);
+    }, 3200));
   }
 }
 
@@ -798,6 +805,10 @@ function canDeleteJob(job: JobSummary) {
   return job.canDelete ?? (job.status !== "running" && !job.worktreePath && job.workspace?.kind !== "worktree");
 }
 
+function cleanupPending() {
+  return pendingCleanupJobs.size > 0 || currentSnapshot?.selectedJob?.cleanupBusy === true;
+}
+
 function updateClearHistoryButton() {
   // 旧版快照没有全量统计时，才根据可见记录估算。
   const { clearable, blockedByWorktree, running } = currentSnapshot?.history ?? (currentSnapshot?.jobs ?? []).reduce(
@@ -811,9 +822,9 @@ function updateClearHistoryButton() {
   if (clearable) hints.push(`可清除 ${clearable} 条`);
   if (blockedByWorktree) hints.push(`${clearable ? "另有 " : ""}${blockedByWorktree} 条需先在任务详情中清理独立 Worktree`);
   if (running) hints.push(`${running} 条运行中，不能清除`);
-  const title = clearingHistory ? "正在清空历史记录…" : scopePending ? "正在加载历史记录…"
+  const title = clearingHistory ? "正在清空历史记录…" : cleanupPending() ? "正在清理 Worktree…" : scopePending ? "正在加载历史记录…"
     : hints.join("，") || "暂无历史记录";
-  el.btnClearHistory.disabled = clearingHistory || scopePending || !clearable;
+  el.btnClearHistory.disabled = clearingHistory || cleanupPending() || scopePending || !clearable;
   el.btnClearHistory.title = title;
   el.clearHistoryHint.textContent = title;
   el.clearHistoryHint.hidden = scopePending || Boolean(clearable && !blockedByWorktree && !running);
@@ -1081,7 +1092,6 @@ function renderSnapshot(snap: Snapshot) {
   syncDragonSpeakUi();
 
   updateScopeUi(snap.counts);
-  updateClearHistoryButton();
 
   if (!selectedJobId || (snap.selectedJob?.jobId !== selectedJobId && !snap.jobs.some((j) => j.jobId === selectedJobId))) {
     selectedJobId = snap.selectedJob?.jobId ?? null;
@@ -1184,7 +1194,6 @@ function renderSnapshot(snap: Snapshot) {
   if (switchedJob) {
     resetDetailContent();
     el.whipNote.value = whipDraftByJob.get(detail.jobId) || "";
-    el.btnSendWhip.disabled = false;
   }
 
   if (detail.events.length === 0) {
@@ -1207,6 +1216,18 @@ function renderSnapshot(snap: Snapshot) {
   const responses = detail.responses ?? renderedResponses?.turns;
   if (prompts) renderTurnList("prompts", prompts);
   if (responses) renderTurnList("response", responses);
+
+  renderJobDiff(detail);
+
+  el.btnAbortJob.style.display = detailStatus === "running" ? "inline-block" : "none";
+  el.btnDeleteJob.style.display = canDeleteJob(detail) ? "inline-block" : "none";
+  el.whipBox.style.display = canSendMessage && detail.threadId && detail.workspace?.kind !== "cleaned" ? "flex" : "none";
+}
+
+function renderJobDiff(detail: JobDetail) {
+  const key = `${detail.jobId}:${detail.whipCount}`;
+  if (!detail.isLiveWorktreeDiff && liveDiffJobKey === key && detail.workspace?.kind !== "cleaned") return;
+  liveDiffJobKey = detail.isLiveWorktreeDiff ? key : null;
 
   const files = detail.changedFiles || [];
   const filesHtml = files.map((f) =>
@@ -1234,25 +1255,6 @@ function renderSnapshot(snap: Snapshot) {
       });
     });
   }
-  renderJobDiff(detail);
-
-  el.btnAbortJob.style.display = detailStatus === "running" ? "inline-block" : "none";
-  el.btnDeleteJob.style.display = canDeleteJob(detail) ? "inline-block" : "none";
-  el.whipBox.style.display = canSendMessage && detail.threadId && detail.workspace?.kind !== "cleaned" ? "flex" : "none";
-}
-
-function resetDetailContent() {
-  renderedPrompts = renderedResponses = renderedDiff = null;
-  el.diffNotice.hidden = true;
-  promptScrollTop = responseScrollTop = diffScrollTop = diffScrollLeft = 0;
-  for (const node of [el.tabPrompts, el.tabResponse, el.diffContent]) {
-    node.replaceChildren();
-    node.scrollTop = 0;
-  }
-  el.diffContent.scrollLeft = 0;
-}
-
-function renderJobDiff(detail: JobDetail) {
   const prefix = detail.isLiveWorktreeDiff ? `${LIVE_DIFF_HEADER}\n` : "";
   const { diffText: text, diffStat: stat } = detail;
   if (renderedDiff?.prefix === prefix && renderedDiff.text === text && renderedDiff.stat === stat) return;
@@ -1268,6 +1270,18 @@ function renderJobDiff(detail: JobDetail) {
     ? `<div class="diff-lines">${renderDiff(prefix + diff)}</div>`
     : '<div class="diff-empty">（当前工作目录暂无 git diff 改动，或非 git 仓库）</div>';
   if (visible) el.diffContent.scrollTo(diffScrollLeft, diffScrollTop);
+}
+
+function resetDetailContent() {
+  liveDiffJobKey = null;
+  renderedPrompts = renderedResponses = renderedDiff = null;
+  el.diffNotice.hidden = true;
+  promptScrollTop = responseScrollTop = diffScrollTop = diffScrollLeft = 0;
+  for (const node of [el.tabPrompts, el.tabResponse, el.diffContent]) {
+    node.replaceChildren();
+    node.scrollTop = 0;
+  }
+  el.diffContent.scrollLeft = 0;
 }
 
 function renderTurnList(tab: "prompts" | "response", turns: JobResponse[]) {
@@ -1413,7 +1427,6 @@ function resetScopeView() {
   el.detailCard.style.display = "none";
   const notice = viewScope === "session" && !boundSessionId ? UNBOUND_JOBS_NOTICE : "";
   setButtonList(el.jobsList, notice ? `<div class="empty">${notice}</div>` : "", "data-job-id");
-  updateClearHistoryButton();
   updateScopeUi();
 }
 
@@ -1437,7 +1450,6 @@ function resetSessionBinding(sessionId: string | null, jobId: string | null = nu
   setButtonList(el.diffFiles, "", "data-uri");
   el.whipNote.value = "";
   el.whipToast.textContent = "";
-  el.btnSendWhip.disabled = false;
   boardMutation = null;
   el.boardComposer.removeAttribute("aria-busy");
   el.boardBody.value = "";
@@ -1992,10 +2004,9 @@ el.scopePills.querySelectorAll<HTMLButtonElement>(".scope-btn").forEach((btn) =>
 });
 
 el.btnClearHistory.addEventListener("click", async () => {
-  if (scopePending || clearingHistory) return;
+  if (el.btnClearHistory.disabled) return;
   clearingHistory = true;
   resetCleanup();
-  updateClearHistoryButton();
   try {
     const res = await mutateSnapshot("app_clear_history", scopeArgs(), (result, current) => {
       if (current && !result.isError) {
@@ -2010,7 +2021,6 @@ el.btnClearHistory.addEventListener("click", async () => {
   } finally {
     clearingHistory = false;
     syncCleanupUi();
-    updateClearHistoryButton();
   }
 });
 
@@ -2067,10 +2077,12 @@ el.btnDeleteJob.addEventListener("click", async () => {
 function syncCleanupUi() {
   const detail = currentSnapshot?.selectedJob;
   const busy = detail && (detail.cleanupBusy || pendingCleanupJobs.has(detail.jobId));
+  updateClearHistoryButton();
+  el.btnSendWhip.disabled = sendingWhip || cleanupPending();
   const confirming = cleanupState.phase === "confirm";
   el.btnCleanupWorktree.hidden = !detail || detail.jobId !== selectedJobId || detail.status === "running" ||
     !(detail.canCleanupWorktree === true || detail.cleanupBusy === true);
-  el.btnCleanupWorktree.disabled = clearingHistory || Boolean(busy);
+  el.btnCleanupWorktree.disabled = clearingHistory || sendingWhip || Boolean(busy);
   el.btnCleanupWorktree.textContent = cleanupState.phase === "checking" ? "检查中…"
     : busy ? "清理中…" : "清理 Worktree";
   el.btnCleanupWorktree.setAttribute("aria-expanded", String(confirming));
@@ -2118,9 +2130,7 @@ async function cleanupWorktree(force: boolean) {
       }
       const target = snap?.selectedJob;
       // 全部历史中的无归属任务不发送 session_id，宿主也可能没有补充会话。
-      const sessionMatches = snap?.activeSessionId != null
-        ? snap.activeSessionId === boundSessionId
-        : !actionArgs.session_id;
+      const sessionMatches = (!detail.sessionId && viewScope === "all") || snap?.activeSessionId === boundSessionId;
       if (el.btnCleanupWorktree.hidden || !result.confirmation ||
           (result.whipCount !== undefined && result.whipCount !== whipCount) ||
           snap?.scope !== viewScope || !sessionMatches ||
@@ -2131,11 +2141,7 @@ async function cleanupWorktree(force: boolean) {
       }
       cleanupState = { phase: "confirm", jobId, whipCount, confirmation: result.confirmation };
       const dirty = result.code === "DIRTY";
-      el.cleanupWarning.textContent = dirty
-        ? "存在未提交的改动或未跟踪的文件。强制清理将永久丢弃这些内容。"
-        : result.directoryMissing
-          ? "原仓库和 Worktree 目录均不存在。确认后仅解除任务与 Worktree 的关联。"
-          : "原仓库已不可用。强制清理将永久删除整个 Worktree 目录及其中的文件。";
+      el.cleanupWarning.textContent = result.message;
       el.cleanupConfirm.textContent = dirty ? "确认丢弃并清理" : "确认强制清理";
       pendingCleanupJobs.delete(jobId);
       syncCleanupUi();
@@ -2175,7 +2181,8 @@ el.btnSendWhip.addEventListener("click", async () => {
     showToast(el.whipToast, "请先输入整改意见", true);
     return;
   }
-  el.btnSendWhip.disabled = true;
+  sendingWhip = true;
+  syncCleanupUi();
   try {
     const res = (await app.sendMessage({
       role: "user",
@@ -2197,7 +2204,8 @@ el.btnSendWhip.addEventListener("click", async () => {
   } catch (e) {
     if (renderedJobId === targetId) showToast(el.whipToast, `发送失败: ${String(e)}`, true);
   } finally {
-    if (renderedJobId === targetId) el.btnSendWhip.disabled = false;
+    sendingWhip = false;
+    syncCleanupUi();
   }
 });
 

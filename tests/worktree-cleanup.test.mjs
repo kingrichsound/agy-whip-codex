@@ -1,0 +1,182 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { gitEnvironment } from "../src/codex-runtime.mjs";
+import { createJobStore } from "../src/job-store.mjs";
+import { createWorktreeCleanup } from "../src/worktree-cleanup.mjs";
+
+function git(cwd, ...args) {
+  return execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.org",
+    "-c", "commit.gpgSign=false", "-c", "core.autocrlf=false", ...args], {
+    cwd, env: gitEnvironment(), encoding: "utf8", windowsHide: true,
+  }).trim();
+}
+
+async function fixture(t) {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "cleanup-")));
+  const rm = fs.rm;
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const instanceId = `inst_${process.pid}_cleanup`;
+  const store = createJobStore({ dataDir: root, instanceId });
+  const { cleanupJobWorktree } = createWorktreeCleanup({ store, instanceId });
+  const origin = path.join(root, "repo");
+  const tree = path.join(store.WORKTREES_DIR, "job");
+  git(root, "init", "-q", "-b", "main", origin);
+  git(origin, "commit", "-q", "--allow-empty", "-m", "base");
+  git(origin, "worktree", "add", "-q", "--detach", tree);
+  const update = (change) => store.updateJobs((jobs) => {
+    change(jobs);
+    return [];
+  });
+  update((jobs) => jobs.push({
+    jobId: "job", status: "completed", whipCount: 0, cwd: tree, worktreePath: tree,
+    originRepoRoot: origin, worktreeBase: git(origin, "rev-parse", "HEAD"),
+  }));
+  const cleanup = (options) => cleanupJobWorktree({ source: "model", jobId: "job", ...options });
+  return { root, origin, tree, store, update, cleanup };
+}
+
+test("a detached commit needs confirmation until merged into the original branch", async (t) => {
+  const { origin, tree, cleanup } = await fixture(t);
+  git(tree, "commit", "-q", "--allow-empty", "-m", "detached");
+  const result = await cleanup({ source: "app", scope: "all", whipCount: 0 });
+  assert.equal(result.code, "DIRTY");
+  assert.equal(result.requiresForce, true);
+  assert.match(result.message, /未合并提交/);
+  git(origin, "merge", "--ff-only", git(tree, "rev-parse", "HEAD"));
+  assert.equal((await cleanup()).code, "REMOVED");
+});
+
+test("explicit force removes a clean worktree with an initialized submodule", async (t) => {
+  const { origin, tree, cleanup } = await fixture(t);
+  git(tree, "-c", "protocol.file.allow=always", "submodule", "add", "-q", origin, "module");
+  git(tree, "commit", "-q", "-m", "add submodule");
+  git(origin, "merge", "--ff-only", git(tree, "rev-parse", "HEAD"));
+  assert.equal(git(tree, "status", "--porcelain"), "");
+  assert.equal((await cleanup({ force: true })).code, "REMOVED");
+});
+
+test("worktree path comparison folds drive and directory case only on Windows", async (t) => {
+  const { tree, update, cleanup } = await fixture(t);
+  update(([job]) => { job.worktreePath = tree.toUpperCase().replace(/^[A-Z]:/, (drive) => drive.toLowerCase()); });
+  assert.equal((await cleanup()).code, process.platform === "win32" ? "REMOVED" : "INVALID_LOCATION");
+});
+
+test("nested directory links and junctions block both Git and orphan removal", async (t) => {
+  const { root, tree, origin, cleanup } = await fixture(t);
+  const outside = path.join(root, "outside");
+  const nested = path.join(tree, "nested");
+  await fs.mkdir(outside);
+  await fs.mkdir(nested);
+  await fs.writeFile(path.join(outside, "keep"), "untouched");
+  await fs.symlink(outside, path.join(nested, "link"), process.platform === "win32" ? "junction" : "dir");
+  for (const orphan of [false, true]) {
+    if (orphan) await fs.rename(origin, origin + "-moved");
+    const result = await cleanup({ force: true });
+    assert.equal(result.code, "UNSAFE_PATH");
+    assert.match(result.message, /Junction/);
+    assert.equal(await fs.readFile(path.join(outside, "keep"), "utf8"), "untouched");
+  }
+});
+
+test("orphan cleanup persists identity before losing .git and retries transient errors", async (t) => {
+  const { tree, origin, store, cleanup } = await fixture(t);
+  await fs.rename(origin, origin + "-moved");
+  const rm = fs.rm;
+  const errors = ["EBUSY", "EPERM", "EACCES", "ENOTEMPTY", "EIO"];
+  const mock = t.mock.method(fs, "rm", async (dir, options) => {
+    assert.equal(options.maxRetries, 0);
+    assert.ok(store.loadJobs()[0].worktreeCleanupVerifiedFingerprint);
+    await rm(path.join(dir, ".git"), { force: true });
+    throw Object.assign(new Error("simulated failure"), { code: errors.shift() });
+  });
+  assert.equal((await cleanup({ force: true })).code, "IO_FAILED");
+  assert.equal(mock.mock.callCount(), 5);
+  mock.mock.restore();
+  assert.equal((await cleanup()).requiresForce, true);
+  assert.equal((await cleanup({ force: true })).code, "ORPHAN_REMOVED");
+  assert.equal(store.loadJobs()[0].worktreeCleanupVerifiedFingerprint, undefined);
+  await assert.rejects(fs.lstat(tree), { code: "ENOENT" });
+});
+
+for (const registered of [true, false]) {
+  test(`partial removal resumes without .git (registered: ${registered})`, async (t) => {
+    const { tree, origin, update, cleanup } = await fixture(t);
+    const stat = await fs.lstat(tree, { bigint: true });
+    update(([job]) => { job.worktreeCleanupVerifiedFingerprint = `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`; });
+    await fs.unlink(path.join(tree, ".git"));
+    if (!registered) git(origin, "worktree", "prune", "--expire=now");
+    assert.equal((await cleanup()).requiresForce, true);
+    assert.equal((await cleanup({ force: true })).ok, true);
+    await assert.rejects(fs.lstat(tree), { code: "ENOENT" });
+    assert.equal(git(origin, "worktree", "list", "--porcelain").match(/^worktree /gm).length, 1);
+  });
+}
+
+test("a replacement directory cannot inherit a failed removal's verification", async (t) => {
+  const { tree, origin, cleanup } = await fixture(t);
+  await fs.rename(origin, origin + "-moved");
+  const mock = t.mock.method(fs, "rm", async () => {
+    await fs.rename(tree, tree + "-old");
+    await fs.mkdir(tree);
+    throw Object.assign(new Error("busy"), { code: "EBUSY" });
+  });
+  assert.equal((await cleanup({ force: true })).code, "UNSAFE_PATH");
+  assert.equal(mock.mock.callCount(), 1);
+  mock.mock.restore();
+  assert.equal((await cleanup({ force: true })).code, "UNVERIFIED_WORKTREE");
+});
+
+test("another running job blocks cleanup in the tree or a child, but not a sibling", async (t) => {
+  const { tree, update, cleanup } = await fixture(t);
+  update((jobs) => jobs.push({ jobId: "other", status: "running", cwd: tree }));
+  assert.equal((await cleanup()).code, "BUSY");
+  update((jobs) => { jobs[1].cwd = path.join(tree, "src"); });
+  assert.equal((await cleanup({ force: true })).code, "BUSY");
+  update((jobs) => { jobs[1].cwd = tree + "-other"; });
+  assert.equal((await cleanup()).code, "REMOVED");
+});
+
+test("registered and orphaned jobs enforce the same session binding", async (t) => {
+  const { origin, update, cleanup } = await fixture(t);
+  update(([job]) => { job.sessionId = "owner"; });
+  for (const orphan of [false, true]) {
+    if (orphan) await fs.rename(origin, origin + "-moved");
+    assert.equal((await cleanup({ force: true })).code, "NOT_FOUND");
+    assert.equal((await cleanup({ sessionId: "other", force: true })).code, "NOT_FOUND");
+  }
+  assert.equal((await cleanup({ sessionId: "owner", force: true })).code, "ORPHAN_REMOVED");
+});
+
+test("unscoped app confirmations survive transport changes and model cleanup is idempotent", async (t) => {
+  const { root, tree } = await fixture(t);
+  await fs.writeFile(path.join(tree, "new"), "dirty");
+  const client = new Client({ name: "cleanup-test", version: "1" });
+  const server = fileURLToPath(new URL("../src/server.mjs", import.meta.url));
+  try {
+    await client.connect(new StdioClientTransport({
+      command: process.execPath, args: [server, "--data-dir", root], env: process.env,
+    }));
+    const check = (sessionId, args) => client.callTool({
+      name: "app_cleanup_worktree", _meta: { sessionId },
+      arguments: { scope: "all", job_id: "job", whip_count: 0, ...args },
+    });
+    const first = await check("transport-a");
+    assert.equal(first.structuredContent.activeSessionId, undefined);
+    const { confirmation } = first.structuredContent.cleanup;
+    assert.ok(confirmation);
+    const second = await check("transport-b", { force: true, confirmation });
+    assert.equal(second.structuredContent.cleanup.code, "REMOVED");
+    const repeat = await client.callTool({ name: "codex_worktree_cleanup", arguments: { job_id: "job" } });
+    assert.equal(repeat.isError, false);
+    assert.match(repeat.content[0].text, /没有待清理/);
+  } finally {
+    await client.close();
+  }
+});

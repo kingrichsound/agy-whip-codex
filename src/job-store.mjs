@@ -935,6 +935,33 @@ function createJobStore({ dataDir, instanceId }) {
     }
   }
 
+  // Snapshots are shared by server readers only. Writers always load fresh, mutable records under lock.
+  let jobsSnapshot;
+
+  function loadJobsSnapshot() {
+    const stamp = jobsFileStamp();
+    if (stamp !== undefined && stamp === jobsSnapshot?.stamp) return jobsSnapshot.jobs;
+    jobsSnapshot = undefined;
+    let jobs;
+    try {
+      // Never cache an empty fallback for a transient read error (including ENOENT after a successful stat).
+      jobs = loadJobsStrict({ allowMissing: stamp === "missing" });
+    } catch {
+      return [];
+    }
+    if (stamp === undefined || (stamp === "missing" && jobs.length)) return jobs;
+    const pending = [jobs];
+    while (pending.length) {
+      const value = pending.pop();
+      Object.freeze(value);
+      for (const child of Object.values(value)) {
+        if (child && typeof child === "object") pending.push(child);
+      }
+    }
+    jobsSnapshot = { stamp, jobs };
+    return jobs;
+  }
+
   function createJobsMonitor(read = loadJobs) {
     let stamp;
     let lastReadAt = -Infinity;
@@ -1195,6 +1222,7 @@ function createJobStore({ dataDir, instanceId }) {
       const retained = jobs.filter((job) => job.status === "running" || job.worktreePath || isLiveForeignJob(job) ||
         terminalCount++ < MAX_HISTORY_JOBS || finishing.get(job.jobId) === job.whipCount);
       saveJson(JOBS_FILE, retained, instanceId, { compact: true });
+      jobsSnapshot = undefined;
       beforeRelease?.();
       // Serialize publication with deletion, sharing one retry budget across the batch.
       const deadline = performance.now() + 150;
@@ -1264,7 +1292,7 @@ function createJobStore({ dataDir, instanceId }) {
     refreshSettings, loadSettingsStrict, updateSettingsLocked, enforceSandbox,
     loadCachedModels, isModelCacheStale, saveCachedModels,
     loadRateLimits, reserveRateLimitsOrder, commitRateLimitsObservation, recordRateLimitsFailure,
-    loadJobsStrict, loadJobs, createJobsMonitor, isLiveForeignJob, isJobOwnerAlive, updateJobs: updateJobsLocked, reconcileStaleJobs,
+    loadJobsStrict, loadJobs, loadJobsSnapshot, createJobsMonitor, isLiveForeignJob, isJobOwnerAlive, updateJobs: updateJobsLocked, reconcileStaleJobs,
     signalName, writeCompletionSignal, readCompletionSignal, waitForTurnCompletion,
     turnInputPath, writeTurnInput, readTurnInput, removeTurnInput, sweepExpiredTurnInputs,
     abortSignalPath, writeAbortSignal, readAbortSignal, removeAbortSignal,

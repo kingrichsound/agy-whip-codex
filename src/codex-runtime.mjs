@@ -983,7 +983,7 @@ class CodexAppServerClient {
     return { models, userAgent, sourceKey };
   }
 
-  async probeMetadata({ timeoutMs = 15_000, quotaTimeoutMs = 5_000, includeModels = true } = {}) {
+  async probeMetadata({ timeoutMs = 15_000, quotaTimeoutMs = 12_000, includeModels = true } = {}) {
     if (this.activeJob || this.conn || this.connectPromise) throw new Error("Metadata probing requires an idle client.");
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || !Number.isFinite(quotaTimeoutMs) || quotaTimeoutMs <= 0) {
       throw new RangeError("Invalid metadata probe timeout.");

@@ -23,6 +23,7 @@ import {
 } from "./job-store.mjs";
 import { CodexAppServerClient, collectGitInfo, readLocalConfigServiceTier } from "./codex-runtime.mjs";
 import { buildQuotaView, normalizeRateLimitsPayload } from "./rate-limits.mjs";
+import { createJobPoller, quotaRefreshAllowed } from "./server-polling.mjs";
 import { createUpdateChecker, parseGithubRepoSlug } from "./update-check.mjs";
 import { canAccessAppJob, createWorktreeCleanup } from "./worktree-cleanup.mjs";
 import { formatJobWorkspace } from "./workspace.mjs";
@@ -59,39 +60,23 @@ const updateChecker = createUpdateChecker({
   currentVersion: VERSION,
   repoSlug: parseGithubRepoSlug(PKG_MANIFEST.repository?.url),
 });
-const RECONCILE_INTERVAL_MS = 4_000;
 const QUOTA_REFRESH_INTERVAL_MS = 5 * 60_000;
-const QUOTA_AUTO_MIN_INTERVAL_MS = 60_000;
 const QUOTA_UNSUPPORTED_RECHECK_MS = 30 * 60_000;
 const QUOTA_RETRY_COOLDOWN_MS = 15_000;
 const MODEL_RETRY_COOLDOWN_MS = 10 * 60_000;
 
-let nextReconcileAt = 0;
+const reconcileIfNeeded = createJobPoller(store);
 let metadataProbeInFlight;
 let modelRefreshPending = false;
 let nextModelRetryAt = 0;
 let lastEngineError;
-
-function reconcileIfNeeded(jobs = store.loadJobs()) {
-  if (Date.now() < nextReconcileAt) return jobs;
-  nextReconcileAt = Date.now() + RECONCILE_INTERVAL_MS;
-  if (!jobs.some((job) => job.status === "running")) return jobs;
-  try {
-    const { recoveredCount } = store.reconcileStaleJobs();
-    return recoveredCount ? store.loadJobs() : jobs;
-  } catch (error) {
-    // Recovery is best-effort; snapshot reads must never fail because of lock contention.
-    process.emitWarning(`Could not reconcile Codex jobs (${error.code || error.name}).`);
-    return jobs;
-  }
-}
 
 function findScopedJob(jobs, jobId, sessionId) {
   return jobs.find((job) => job.jobId === jobId && (!sessionId || job.sessionId === sessionId));
 }
 
 function findJob(jobId, sessionId) {
-  return findScopedJob(store.loadJobs(), jobId, sessionId);
+  return findScopedJob(store.loadJobsSnapshot(), jobId, sessionId);
 }
 
 function jobNotFound(jobId) {
@@ -235,7 +220,7 @@ function runMetadataProbe({ bypassCooldown = false, updateModels = true, silent 
     }
     return metadataProbeInFlight.promise.then(() => runMetadataProbe({ bypassCooldown, updateModels, silent }));
   }
-  if (!bypassCooldown && Date.now() < store.loadRateLimits().refresh.nextAttemptAtMs) {
+  if (!bypassCooldown && !quotaRefreshAllowed(store.loadRateLimits().refresh, Date.now())) {
     return Promise.resolve({ quotaError: "额度刷新暂缓，请稍后重试" });
   }
   const client = new CodexAppServerClient({
@@ -264,7 +249,7 @@ function runMetadataProbe({ bypassCooldown = false, updateModels = true, silent 
       }
       let res;
       try {
-        res = await client.probeMetadata({ timeoutMs: 15_000, quotaTimeoutMs: 5_000, includeModels: flight.includeModels });
+        res = await client.probeMetadata({ timeoutMs: 15_000, quotaTimeoutMs: 12_000, includeModels: flight.includeModels });
       } catch (error) {
         res = { modelsError: error };
       }
@@ -312,10 +297,9 @@ async function maybeRefreshStaleModels() {
 function maybeScheduleQuotaRefresh(allJobs, nowMs = Date.now()) {
   if (metadataProbeInFlight || allJobs.some((job) => job.status === "running")) return;
   const record = store.loadRateLimits();
+  if (!quotaRefreshAllowed(record.refresh, nowMs, { automatic: true })) return;
   const quota = buildQuotaView(record, nowMs);
-  const { lastAttemptAtMs, lastSuccessAtMs, nextAttemptAtMs } = record.refresh;
-  if (nowMs < nextAttemptAtMs) return;
-  if (lastAttemptAtMs !== null && nowMs - lastAttemptAtMs < QUOTA_AUTO_MIN_INTERVAL_MS) return;
+  const { lastAttemptAtMs, lastSuccessAtMs } = record.refresh;
   if (quota.status === "unsupported") {
     if (lastAttemptAtMs === null || nowMs - lastAttemptAtMs >= QUOTA_UNSUPPORTED_RECHECK_MS) {
       void runMetadataProbe({ updateModels: false }).catch((error) => {
@@ -1492,10 +1476,7 @@ try {
   process.emitWarning(`Startup turn input sweep failed (${error.code || error.name}).`);
 }
 
-setInterval(() => {
-  if (Date.now() < nextReconcileAt) return;
-  reconcileIfNeeded();
-}, 1_000).unref();
+setInterval(() => reconcileIfNeeded({ background: true }), 1_000).unref();
 
 const transport = new StdioServerTransport();
 await server.connect(transport);

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import { atomicWriteFileSync, parseStoreJson } from "./atomic-file.mjs";
+import { atomicWriteFileSync, isJsonObject, parseStoreJson, removeFileWithRetry } from "./atomic-file.mjs";
 
 const MAX_PINS = 20;
 const MAX_MESSAGES = 300;
@@ -51,7 +51,11 @@ function readBoardFile(file, sessionId) {
     typeof board?.sessionId === "string" && board.sessionId.trim() &&
     (sessionId === undefined || board.sessionId === sessionId) &&
     Number.isSafeInteger(board.seq) && board.seq >= 0 &&
-    Array.isArray(board.pins) && Array.isArray(board.messages), "BOARD_CORRUPT");
+    Array.isArray(board.pins) && board.pins.every((pin) => isJsonObject(pin) &&
+      typeof pin.key === "string" && typeof pin.title === "string" && typeof pin.content === "string") &&
+    Array.isArray(board.messages) && board.messages.every((msg) => isJsonObject(msg) &&
+      Number.isSafeInteger(msg.seq) && msg.seq >= 0 && typeof msg.from === "string" && typeof msg.body === "string"),
+  "BOARD_CORRUPT");
 }
 
 function loadBoard(file, sessionId) {
@@ -139,7 +143,7 @@ function releaseLock(lockPath, fd, firstError) {
     firstError ??= error;
   }
   try {
-    fs.unlinkSync(lockPath);
+    removeFileWithRetry(lockPath, 300);
   } catch (error) {
     firstError ??= error;
   }

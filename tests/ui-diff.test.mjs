@@ -24,6 +24,17 @@ test("manual refresh survives unchanged polls only until the persisted diff chan
   }
 });
 
+test("a manual refresh that falls back to the unchanged persisted diff clears the live view", () => {
+  const saved = { ...snapshot, persistedDiffVersion: "v1", isLiveWorktreeDiff: false };
+  const refreshed = nextDiffState(null, { ...live, persistedDiffVersion: "v1" }, { manualRefresh: true });
+  assert.equal(refreshed.live, true);
+  const polled = nextDiffState(refreshed, saved);
+  assert.equal(polled.live, true);
+  const fallback = nextDiffState(polled, saved, { manualRefresh: true });
+  assert.equal(fallback.live, false);
+  assert.equal(nextDiffState(fallback, saved).live, false);
+});
+
 test("a live refresh in a new whip yields to the first changed persisted diff", () => {
   const previous = nextDiffState(null, { ...snapshot, persistedDiffVersion: "v1" });
   const refreshed = nextDiffState(previous, { ...live, whipCount: 2, persistedDiffVersion: "v1" });

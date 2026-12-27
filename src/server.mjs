@@ -237,7 +237,7 @@ function saveProbedRateLimits(res, order) {
 
 function runMetadataProbe({ bypassCooldown = false, updateModels = true, silent = false } = {}) {
   if (metadataProbeInFlight) {
-    if (!updateModels || metadataProbeInFlight.includeModels) {
+    if ((!updateModels || metadataProbeInFlight.includeModels) && (silent || metadataProbeInFlight.includeQuota)) {
       metadataProbeInFlight.showModelStatus ||= updateModels && !silent;
       metadataProbeInFlight.silent &&= silent;
       return metadataProbeInFlight.promise;
@@ -256,6 +256,7 @@ function runMetadataProbe({ bypassCooldown = false, updateModels = true, silent 
   const flight = {
     client,
     includeModels: updateModels,
+    includeQuota: !silent || quotaRefreshAllowed(store.loadRateLimits().refresh, Date.now(), { automatic: true }),
     showModelStatus: updateModels && !silent,
     silent,
     startedUpdatedAt,
@@ -267,13 +268,15 @@ function runMetadataProbe({ bypassCooldown = false, updateModels = true, silent 
       if (metadataProbeInFlight !== flight) return cancelled;
       let order;
       try {
-        order = store.reserveRateLimitsOrder();
+        if (flight.includeQuota) order = store.reserveRateLimitsOrder();
       } catch (error) {
         process.emitWarning(`Could not reserve Codex quota order (${error.code || error.name}).`);
       }
       let res;
       try {
-        res = await client.probeMetadata({ timeoutMs: 15_000, quotaTimeoutMs: 12_000, includeModels: flight.includeModels });
+        res = await client.probeMetadata({
+          timeoutMs: 15_000, quotaTimeoutMs: 12_000, includeModels: flight.includeModels, includeQuota: flight.includeQuota,
+        });
       } catch (error) {
         res = { modelsError: error };
       }

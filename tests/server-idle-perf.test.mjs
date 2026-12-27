@@ -3,6 +3,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { CodexAppServerClient } from "../src/codex-runtime.mjs";
 import { createJobStore, RUNNER_HEARTBEAT_STALE_MS } from "../src/job-store.mjs";
 import { normalizeRateLimitsPayload } from "../src/rate-limits.mjs";
@@ -142,6 +145,46 @@ test("only automatic quota retries back off, capped at 30 minutes, until a newer
   assert.equal(refresh.nextAttemptAtMs, null);
   assert.equal(quotaRefreshAllowed(refresh, nowMs + 59_999, automatic), false);
   assert.equal(quotaRefreshAllowed(refresh, nowMs + 60_000, automatic), true);
+});
+
+test("silent stale-model refresh skips quota RPCs during automatic backoff but manual refresh still works", async (t) => {
+  const { store } = fixture(t);
+  const before = store.recordRateLimitsFailure({ nowMs: Date.now() - 20_000, cooldownMs: 15_000 });
+  const log = path.join(store.DATA_DIR, "rpc.log");
+  // Exercise the server's scheduling and probe code, replacing only the connection and RPC transport.
+  const script = `
+    import fs from "node:fs";
+    import { CodexAppServerClient } from "./src/codex-runtime.mjs";
+    Date.now = () => ${Date.now()};
+    CodexAppServerClient.prototype.ensureConnected = async () => ({});
+    CodexAppServerClient.prototype.sendRequestOn = async (_, method) => {
+      fs.appendFileSync(${JSON.stringify(log)}, method + "\\n");
+      return method === "model/list" ? [{ id: "updated" }] : { rateLimits: { primary: { usedPercent: 10 } } };
+    };
+    await import("./src/server.mjs");
+  `;
+  const client = new Client({ name: "quota-test", version: "1" });
+  t.after(() => client.close());
+  await client.connect(new StdioClientTransport({
+    command: process.execPath, args: ["--input-type=module", "-e", script], cwd: new URL("../", import.meta.url),
+    env: { PLUGIN_DATA: store.DATA_DIR, CODEX_OVERSEER_DISABLE_UPDATE_CHECK: "1" },
+  }));
+  async function refreshStaleModels() {
+    await client.callTool({ name: "open_codex_monitor", arguments: {} });
+    for (let i = 0; i < 100 && store.isModelCacheStale(); i++) await delay(20);
+    assert.equal(store.loadCachedModels()[0].id, "updated");
+  }
+  await refreshStaleModels();
+  assert.equal(fs.readFileSync(log, "utf8"), "model/list\n");
+  assert.deepEqual(store.loadRateLimits(), before);
+  await client.callTool({ name: "app_refresh_quota", arguments: {} });
+  assert.equal(fs.readFileSync(log, "utf8"), "model/list\naccount/rateLimits/read\n");
+  assert.equal(store.loadRateLimits().refresh.failureCount, 0);
+
+  fs.unlinkSync(store.MODELS_FILE);
+  store.recordRateLimitsFailure({ nowMs: Date.now() - 60_000, cooldownMs: 15_000 });
+  await refreshStaleModels();
+  assert.equal(fs.readFileSync(log, "utf8"), "model/list\naccount/rateLimits/read\n".repeat(2));
 });
 
 test("quota-only probes default to 12 seconds and respect shorter explicit budgets", async (t) => {

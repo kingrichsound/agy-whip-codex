@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -78,11 +79,16 @@ export class StoreCorruptError extends Error {
   }
 }
 
+export function isJsonObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 // Only classify bytes from a successful read. Never expose JSON.parse's input excerpt.
 export function parseStoreJson(buf, file, validate, code = "STORE_CORRUPT") {
   const corrupt = (reason) => new StoreCorruptError(file, buf.length, reason, code);
   if (!buf.length) throw corrupt("EMPTY_FILE");
   if (buf.every((byte) => byte === 0)) throw corrupt("ALL_ZERO");
+  if (!isUtf8(buf)) throw corrupt("INVALID_JSON");
   let value;
   try {
     value = JSON.parse(buf.toString("utf8"));

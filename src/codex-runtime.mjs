@@ -983,7 +983,7 @@ class CodexAppServerClient {
     return { models, userAgent, sourceKey };
   }
 
-  async probeMetadata({ timeoutMs = 15_000, quotaTimeoutMs = 12_000, includeModels = true } = {}) {
+  async probeMetadata({ timeoutMs = 15_000, quotaTimeoutMs = 12_000, includeModels = true, includeQuota = true } = {}) {
     if (this.activeJob || this.conn || this.connectPromise) throw new Error("Metadata probing requires an idle client.");
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || !Number.isFinite(quotaTimeoutMs) || quotaTimeoutMs <= 0) {
       throw new RangeError("Invalid metadata probe timeout.");
@@ -1009,8 +1009,10 @@ class CodexAppServerClient {
       }
 
       const [models, rateLimits] = await Promise.allSettled([
-        includeModels ? this.refreshModelsOn(conn, timeoutMs) : Promise.resolve(undefined),
-        this.sendRequestOn(conn, "account/rateLimits/read", {}, Math.min(timeoutMs, quotaTimeoutMs)),
+        includeModels ? this.refreshModelsOn(conn, timeoutMs) : undefined,
+        includeQuota
+          ? this.sendRequestOn(conn, "account/rateLimits/read", {}, Math.min(timeoutMs, quotaTimeoutMs))
+          : undefined,
       ]);
       return {
         models: models.value,

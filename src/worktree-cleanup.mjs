@@ -518,7 +518,8 @@ export function createWorktreeCleanup({ store, instanceId }) {
           activeWorktreeCleanups.add(jobId);
           return [];
         });
-      } catch {
+      } catch (error) {
+        if (error?.code === "STORE_CORRUPT") return result({ jobId }, "STORE_FAILED", { message: error.message });
         return result({ jobId }, "STORE_FAILED");
       }
       if (!job) return rejection;

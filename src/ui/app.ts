@@ -1,7 +1,7 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 import { z } from "zod";
 import { DIFF_TRUNCATION_PREFIX, fileStatusClass, LIVE_DIFF_HEADER, renderDiff } from "./diff.ts";
-import { nextDiffState } from "./diff-state.ts";
+import { nextDiffState, type DiffState } from "./diff-state.ts";
 import { escapeHtml } from "./html.ts";
 import { setRichText } from "./markdown.ts";
 
@@ -263,7 +263,7 @@ let activeTab: DetailTab = "events";
 let renderedPrompts: RenderedTurns | null = null;
 let renderedResponses: RenderedTurns | null = null;
 let renderedDiff: { prefix: string; text?: string; stat?: string } | null = null;
-let diffState: ReturnType<typeof nextDiffState> | null = null;
+let diffState: DiffState | null = null;
 let renderedBoardSignature: string | null = null;
 let promptScrollTop = 0;
 let responseScrollTop = 0;
@@ -1031,7 +1031,7 @@ function renderDetailWorkspace(workspace?: JobWorkspace, switchedJob = false) {
   el.detailWorkspace.title = workspace.copyPath ? `${workspace.copyPath}\n点击复制路径` : "";
 }
 
-function renderSnapshot(snap: Snapshot) {
+function renderSnapshot(snap: Snapshot, manualRefresh: boolean) {
   if (viewScope === "all" && boundSessionId && !snap.activeSessionId && snap.counts && currentSnapshot?.counts) {
     snap = {
       ...snap,
@@ -1219,15 +1219,15 @@ function renderSnapshot(snap: Snapshot) {
   if (prompts) renderTurnList("prompts", prompts);
   if (responses) renderTurnList("response", responses);
 
-  renderJobDiff(detail);
+  renderJobDiff(detail, manualRefresh);
 
   el.btnAbortJob.style.display = detailStatus === "running" ? "inline-block" : "none";
   el.btnDeleteJob.style.display = canDeleteJob(detail) ? "inline-block" : "none";
   el.whipBox.style.display = canSendMessage && detail.threadId && detail.workspace?.kind !== "cleaned" ? "flex" : "none";
 }
 
-function renderJobDiff(detail: JobDetail) {
-  diffState = nextDiffState(diffState, detail);
+function renderJobDiff(detail: JobDetail, manualRefresh: boolean) {
+  diffState = nextDiffState(diffState, detail, { manualRefresh });
   if (diffState.live && !detail.isLiveWorktreeDiff) return;
 
   const files = detail.changedFiles || [];
@@ -1408,13 +1408,13 @@ type SnapshotResult = {
   content?: Array<{ text?: string }>;
 };
 
-function applySnapshot(seq: number, snap?: Snapshot) {
+function applySnapshot(seq: number, snap?: Snapshot, manualRefresh = false) {
   if (seq !== viewSeq || !snap || snap.scope !== viewScope) return;
   if (snap.activeSessionId && snap.activeSessionId !== boundSessionId) return;
   if (viewScope === "session" && (snap.activeSessionId ?? null) !== boundSessionId) return;
   if (snap.board && snap.board.sessionId !== boundSessionId) return;
   scopePending = false;
-  renderSnapshot(snap);
+  renderSnapshot(snap, manualRefresh);
 }
 
 function resetScopeView() {
@@ -1543,7 +1543,7 @@ async function fetchSnapshot(refreshGit = false) {
       void fetchSnapshot(false);
       return;
     }
-    applySnapshot(reqSeq, snap);
+    applySnapshot(reqSeq, snap, refreshGit);
     nextMs = snap.engine.runningJobs > 0 || (activeView === "board" && boundSessionId) ? 1500 : 4500;
   } catch {
     if (reqSeq !== viewSeq) return;

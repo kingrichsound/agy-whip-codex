@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import {
-  TRANSIENT_FILE_ERRORS, atomicWriteFileSync, parseStoreJson, removeFileWithRetry, retryFileOperation,
+  TRANSIENT_FILE_ERRORS, atomicWriteFileSync, isJsonObject, parseStoreJson, removeFileWithRetry, retryFileOperation,
 } from "./atomic-file.mjs";
 import { DEFAULT_DRAGON_SPEAK_LEVEL, normalizeDragonSpeakLevel } from "./dragon-speak.mjs";
 import { sanitizeRateLimitsRecord } from "./rate-limits.mjs";
@@ -714,8 +714,7 @@ function createJobStore({ dataDir, instanceId }) {
 
   function loadSettingsStrict(fallback = {}) {
     return sanitizeSettings(loadStoreJson(SETTINGS_FILE, (value) =>
-      value !== null && typeof value === "object" && !Array.isArray(value) &&
-      (value.sandbox === undefined || SANDBOX_ENUM.safeParse(value.sandbox).success), fallback));
+      isJsonObject(value) && typeof value.sandbox === "string" && SANDBOX_ENUM.safeParse(value.sandbox).success, fallback));
   }
 
   function updateSettingsLocked(mutator) {
@@ -897,7 +896,11 @@ function createJobStore({ dataDir, instanceId }) {
   }
 
   function loadJobsStrict({ allowMissing = true } = {}) {
-    const records = loadStoreJson(JOBS_FILE, Array.isArray, allowMissing ? [] : undefined);
+    const records = loadStoreJson(JOBS_FILE, (jobs) => Array.isArray(jobs) && jobs.every((job) =>
+      isJsonObject(job) && typeof job.jobId === "string" && job.jobId.trim().length > 0 &&
+      (job.changedFiles === undefined || (Array.isArray(job.changedFiles) &&
+        job.changedFiles.every((file) => isJsonObject(file) && typeof file.path === "string")))
+    ), allowMissing ? [] : undefined);
     return records.map(sanitizeJob).filter(Boolean);
   }
 

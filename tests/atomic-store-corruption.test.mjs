@@ -126,6 +126,10 @@ test("corrupt jobs are classified from bytes, preserved, and never cached", (t) 
   t.mock.method(Date, "now", () => now);
   for (const [data, reason] of [
     [zeros, "ALL_ZERO"], ["", "EMPTY_FILE"], ['[{"prompt":"private"\0', "INVALID_JSON"], ["{}", "INVALID_SCHEMA"],
+    ['[{"jobId":"ok"},{}]', "INVALID_SCHEMA"], ['[{"jobId":"  "}]', "INVALID_SCHEMA"],
+    ['[{"jobId":"j","changedFiles":{}}]', "INVALID_SCHEMA"],
+    ['[{"jobId":"j","changedFiles":[null]}]', "INVALID_SCHEMA"],
+    ['[{"jobId":"j","changedFiles":[{"path":0}]}]', "INVALID_SCHEMA"],
   ]) {
     fs.writeFileSync(store.JOBS_FILE, data);
     const { error } = store.inspectJobsSnapshot();
@@ -162,10 +166,22 @@ test("unreadable jobs keep their I/O error and are retried on the next snapshot"
 
 test("corrupt settings cannot weaken the sandbox or be overwritten", (t) => {
   const store = fixture(t);
-  for (const data of [zeros, "[]", '{"sandbox":"invalid"}', '{"sandbox":']) {
+  assert.equal(store.loadSettingsStrict().sandbox, "workspace-write");
+  store.updateSettingsLocked((next) => { next.sandbox = "read-only"; });
+  assert.equal(store.enforceSandbox("workspace-write").sandbox, "read-only");
+  const invalidUtf8 = fs.readFileSync(store.SETTINGS_FILE);
+  invalidUtf8[invalidUtf8.indexOf("sandbox")] = 0xff;
+  for (const [data, reason] of [
+    [zeros, "ALL_ZERO"], ["[]", "INVALID_SCHEMA"], ['{"sandbox":"invalid"}', "INVALID_SCHEMA"],
+    ['{"sandbox":', "INVALID_JSON"], [invalidUtf8, "INVALID_JSON"], ['{"randbox":"read-only"}', "INVALID_SCHEMA"],
+  ]) {
     fs.writeFileSync(store.SETTINGS_FILE, data);
-    assert.throws(() => store.enforceSandbox("workspace-write"), { code: "STORE_CORRUPT" });
-    assert.throws(() => store.updateSettingsLocked(() => {}), { code: "STORE_CORRUPT" });
+    let warning;
+    assert.equal(store.refreshSettings((error) => { warning = error; }).sandbox, "read-only");
+    assert.equal(warning.code, "STORE_CORRUPT");
+    assert.equal(warning.reason, reason);
+    assert.throws(() => store.enforceSandbox("workspace-write"), { code: "STORE_CORRUPT", reason });
+    assert.throws(() => store.updateSettingsLocked(() => {}), { code: "STORE_CORRUPT", reason });
     assert.deepEqual(fs.readFileSync(store.SETTINGS_FILE), Buffer.from(data));
   }
 });
@@ -190,11 +206,42 @@ test("board signal failures warn after commit, corrupt boards reject reads and w
   assert.deepEqual(fs.readFileSync(file), zeros);
 });
 
-test("board lock release still unlinks on close failure and reports the first error", (t) => {
+test("invalid board entries reject reads and writes without replacing the board", (t) => {
+  const { DATA_DIR: dir } = fixture(t);
+  postBoardMessage(dir, sid, message);
+  const file = path.join(dir, "boards", boardName);
+  const board = readBoard(dir, sid);
+  for (const change of [
+    { pins: [null] }, { pins: [{ key: "k", title: "t" }] },
+    { messages: [null] }, { messages: [{ ...message, seq: -1 }] }, { messages: [{ seq: 0, from: "a" }] },
+  ]) {
+    const data = JSON.stringify({ ...board, ...change });
+    fs.writeFileSync(file, data);
+    assert.throws(() => readBoard(dir, sid), { code: "BOARD_CORRUPT", reason: "INVALID_SCHEMA" });
+    assert.throws(() => clearBoard(dir, sid), { code: "BOARD_CORRUPT", reason: "INVALID_SCHEMA" });
+    assert.equal(fs.readFileSync(file, "utf8"), data);
+  }
+});
+
+test("board lock release retries a transient EPERM without leaving a lock", (t) => {
+  const { DATA_DIR: dir } = fixture(t);
+  const lock = path.join(dir, "boards", boardName + ".lock");
+  const remove = fs.rmSync;
+  let attempts = 0;
+  t.mock.method(fs, "rmSync", (file, options) => {
+    if (file === lock && ++attempts === 1) throw Object.assign(new Error(), { code: "EPERM" });
+    remove(file, options);
+  });
+  assert.equal(postBoardMessage(dir, sid, message).seq, 1);
+  assert.equal(attempts, 2);
+  assert.equal(fs.existsSync(lock), false);
+});
+
+test("board lock release still removes the lock on close failure and reports the first error", (t) => {
   const { DATA_DIR: dir } = fixture(t);
   const open = fs.openSync;
   const close = fs.closeSync;
-  const unlink = fs.unlinkSync;
+  const remove = fs.rmSync;
   let lockFd;
   t.mock.method(fs, "openSync", (file, ...args) => {
     const fd = open(file, ...args);
@@ -205,9 +252,9 @@ test("board lock release still unlinks on close failure and reports the first er
     close(fd);
     if (fd === lockFd) throw new Error("lock close");
   });
-  t.mock.method(fs, "unlinkSync", (file) => {
-    unlink(file);
-    throw new Error("lock unlink");
+  t.mock.method(fs, "rmSync", (file, options) => {
+    remove(file, options);
+    if (file.endsWith(".lock")) throw new Error("lock removal");
   });
   assert.throws(() => postBoardMessage(dir, sid, message), /lock close/);
   assert.equal(fs.existsSync(path.join(dir, "boards", boardName + ".lock")), false);
@@ -239,7 +286,7 @@ function checkDiagnostic(result, code, file) {
   assert.equal(result.isError, true, text);
   assert.ok(text.startsWith("[" + code + "] " + file), text);
   assert.match(text, /128 字节.*0x00.*未自动覆盖/);
-  assert.doesNotMatch(text, /\0|private|Unexpected token|未找到任务|没有 Codex 任务记录|\n\s+at /);
+  assert.doesNotMatch(text, /\0|private|Unexpected token|未找到任务|没有 Codex 任务记录|可能已移除|\n\s+at /);
 }
 
 test("MCP surfaces corrupt jobs and settings and recovers without a restart", async (t) => {
@@ -251,6 +298,7 @@ test("MCP surfaces corrupt jobs and settings and recovers without a restart", as
     for (const [name, args] of [
       ["codex_status"], ["codex_trace", { job_id: "j" }],
       ["codex_dispatch", turn], ["codex_whip", { ...turn, job_id: "j" }],
+      ["codex_worktree_cleanup", { job_id: "j" }], ["app_cleanup_worktree", { job_id: "j", whip_count: 0 }],
     ]) {
       checkDiagnostic(await call(name, args), "STORE_CORRUPT", "jobs.json");
     }
@@ -266,6 +314,10 @@ test("MCP surfaces corrupt jobs and settings and recovers without a restart", as
     }]));
     assert.match((await call("codex_status")).content[0].text, /j \[completed\]/);
     assert.equal((await call("app_get_snapshot")).structuredContent.engine.lastError, undefined);
+    fs.writeFileSync(store.SETTINGS_FILE, '{"randbox":"read-only"}');
+    const { structuredContent: snap } = await call("app_get_snapshot");
+    assert.match(snap.engine.lastError, /\[STORE_CORRUPT\] settings\.json/);
+    assert.equal(snap.settings.sandbox, "read-only");
     fs.writeFileSync(store.SETTINGS_FILE, zeros);
     checkDiagnostic(await call("codex_dispatch", turn), "STORE_CORRUPT", "settings.json");
     checkDiagnostic(await call("codex_whip", { ...turn, job_id: "j" }), "STORE_CORRUPT", "settings.json");

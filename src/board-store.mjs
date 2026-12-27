@@ -52,9 +52,11 @@ function readBoardFile(file, sessionId) {
     (sessionId === undefined || board.sessionId === sessionId) &&
     Number.isSafeInteger(board.seq) && board.seq >= 0 &&
     Array.isArray(board.pins) && board.pins.every((pin) => isJsonObject(pin) &&
-      typeof pin.key === "string" && typeof pin.title === "string" && typeof pin.content === "string") &&
+      typeof pin.key === "string" && typeof pin.title === "string" && typeof pin.content === "string" &&
+      typeof pin.updatedBy === "string") &&
     Array.isArray(board.messages) && board.messages.every((msg) => isJsonObject(msg) &&
-      Number.isSafeInteger(msg.seq) && msg.seq >= 0 && typeof msg.from === "string" && typeof msg.body === "string"),
+      Number.isSafeInteger(msg.seq) && msg.seq >= 0 && typeof msg.from === "string" && typeof msg.body === "string" &&
+      typeof msg.to === "string" && typeof msg.ts === "string"),
   "BOARD_CORRUPT");
 }
 

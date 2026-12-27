@@ -126,10 +126,14 @@ test("corrupt jobs are classified from bytes, preserved, and never cached", (t) 
   t.mock.method(Date, "now", () => now);
   for (const [data, reason] of [
     [zeros, "ALL_ZERO"], ["", "EMPTY_FILE"], ['[{"prompt":"private"\0', "INVALID_JSON"], ["{}", "INVALID_SCHEMA"],
-    ['[{"jobId":"ok"},{}]', "INVALID_SCHEMA"], ['[{"jobId":"  "}]', "INVALID_SCHEMA"],
-    ['[{"jobId":"j","changedFiles":{}}]', "INVALID_SCHEMA"],
-    ['[{"jobId":"j","changedFiles":[null]}]', "INVALID_SCHEMA"],
-    ['[{"jobId":"j","changedFiles":[{"path":0}]}]', "INVALID_SCHEMA"],
+    ['[{"jobId":"ok","status":"completed"},{"status":"running"}]', "INVALID_SCHEMA"],
+    ['[{"jobId":"  ","status":"running"}]', "INVALID_SCHEMA"],
+    ['[{"jobId":"j","status":"sunning"}]', "INVALID_SCHEMA"],
+    ['[{"jobId":"j","status":"running","changedFiles":{}}]', "INVALID_SCHEMA"],
+    ['[{"jobId":"j","status":"running","changedFiles":[null]}]', "INVALID_SCHEMA"],
+    ['[{"jobId":"j","status":"running","changedFiles":[{"path":0,"status":"M"}]}]', "INVALID_SCHEMA"],
+    ['[{"jobId":"j","status":"running","changedFiles":[{"path":"a"}]}]', "INVALID_SCHEMA"],
+    ['[{"jobId":"j","status":"running","changedFiles":[{"path":"a","status":"M","fileUri":0}]}]', "INVALID_SCHEMA"],
   ]) {
     fs.writeFileSync(store.JOBS_FILE, data);
     const { error } = store.inspectJobsSnapshot();
@@ -146,7 +150,10 @@ test("corrupt jobs are classified from bytes, preserved, and never cached", (t) 
     assert.throws(() => store.updateJobs(() => []), { code: "STORE_CORRUPT", reason });
     assert.deepEqual(fs.readFileSync(store.JOBS_FILE), Buffer.from(data));
   }
-  fs.writeFileSync(store.JOBS_FILE, '[{"jobId":"ok","status":"completed"}]');
+  fs.writeFileSync(store.JOBS_FILE, JSON.stringify([{
+    jobId: "ok", status: "completed",
+    changedFiles: [{ path: "a", status: "M" }, { path: "b", status: "A", fileUri: "file:///b" }],
+  }]));
   const { jobs, error } = store.inspectJobsSnapshot();
   assert.equal(error, undefined);
   assert.equal(jobs[0].jobId, "ok");
@@ -208,12 +215,16 @@ test("board signal failures warn after commit, corrupt boards reject reads and w
 
 test("invalid board entries reject reads and writes without replacing the board", (t) => {
   const { DATA_DIR: dir } = fixture(t);
-  postBoardMessage(dir, sid, message);
+  const storedMessage = postBoardMessage(dir, sid, message);
   const file = path.join(dir, "boards", boardName);
   const board = readBoard(dir, sid);
   for (const change of [
-    { pins: [null] }, { pins: [{ key: "k", title: "t" }] },
-    { messages: [null] }, { messages: [{ ...message, seq: -1 }] }, { messages: [{ seq: 0, from: "a" }] },
+    { pins: [null] }, { pins: [{ key: "k", title: "t", updatedBy: "agent" }] },
+    { pins: [{ key: "k", title: "t", content: "c" }] },
+    { messages: [null] }, { messages: [{ ...storedMessage, seq: -1 }] },
+    { messages: [{ ...storedMessage, body: undefined }] },
+    { messages: [{ ...storedMessage, to: undefined }] },
+    { messages: [{ ...storedMessage, ts: undefined }] },
   ]) {
     const data = JSON.stringify({ ...board, ...change });
     fs.writeFileSync(file, data);

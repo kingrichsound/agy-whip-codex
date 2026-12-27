@@ -898,8 +898,10 @@ function createJobStore({ dataDir, instanceId }) {
   function loadJobsStrict({ allowMissing = true } = {}) {
     const records = loadStoreJson(JOBS_FILE, (jobs) => Array.isArray(jobs) && jobs.every((job) =>
       isJsonObject(job) && typeof job.jobId === "string" && job.jobId.trim().length > 0 &&
+      VALID_STATUSES.has(job.status) &&
       (job.changedFiles === undefined || (Array.isArray(job.changedFiles) &&
-        job.changedFiles.every((file) => isJsonObject(file) && typeof file.path === "string")))
+        job.changedFiles.every((file) => isJsonObject(file) && typeof file.path === "string" &&
+          typeof file.status === "string" && (file.fileUri === undefined || typeof file.fileUri === "string"))))
     ), allowMissing ? [] : undefined);
     return records.map(sanitizeJob).filter(Boolean);
   }

@@ -55,6 +55,8 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           node --check src/server.mjs
+          node --check src/server-polling.mjs
+          node --check src/atomic-file.mjs
           node --check src/job-store.mjs
           node --check src/codex-runtime.mjs
           node --check src/rate-limits.mjs

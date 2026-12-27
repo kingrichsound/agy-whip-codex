@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
+import { atomicWriteFileSync, parseStoreJson } from "./atomic-file.mjs";
 
 const MAX_PINS = 20;
 const MAX_MESSAGES = 300;
@@ -45,27 +46,21 @@ function signalFile(dataDir, sessionId) {
   return path.join(dataDir, "signals", `board.${boardKey(sessionId)}.json`);
 }
 
-function parseBoard(raw) {
-  const board = JSON.parse(raw);
-  if (typeof board?.sessionId !== "string" || !board.sessionId.trim() ||
-      !Number.isSafeInteger(board.seq) || board.seq < 0 ||
-      !Array.isArray(board.pins) || !Array.isArray(board.messages)) {
-    throw new Error("Invalid board data");
-  }
-  return board;
+function readBoardFile(file, sessionId) {
+  return parseStoreJson(fs.readFileSync(file), `boards/${path.basename(file)}`, (board) =>
+    typeof board?.sessionId === "string" && board.sessionId.trim() &&
+    (sessionId === undefined || board.sessionId === sessionId) &&
+    Number.isSafeInteger(board.seq) && board.seq >= 0 &&
+    Array.isArray(board.pins) && Array.isArray(board.messages), "BOARD_CORRUPT");
 }
 
 function loadBoard(file, sessionId) {
-  let raw;
   try {
-    raw = fs.readFileSync(file, "utf8");
+    return readBoardFile(file, sessionId);
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
     return { sessionId, seq: 0, updatedAt: new Date().toISOString(), pins: [], messages: [] };
   }
-  const board = parseBoard(raw);
-  if (board.sessionId !== sessionId) throw new Error("Board session mismatch");
-  return board;
 }
 
 export function listBoardSummaries(dataDir, { includePinTitle = false } = {}) {
@@ -81,9 +76,7 @@ export function listBoardSummaries(dataDir, { includePinTitle = false } = {}) {
   for (const file of files) {
     if (!file.isFile() || !file.name.endsWith(".json")) continue;
     try {
-      const { sessionId, seq, pins, messages, updatedAt } = parseBoard(
-        fs.readFileSync(path.join(dir, file.name), "utf8")
-      );
+      const { sessionId, seq, pins, messages, updatedAt } = readBoardFile(path.join(dir, file.name));
       if (file.name !== `${boardKey(sessionId)}.json` ||
           typeof updatedAt !== "string" || !Number.isFinite(Date.parse(updatedAt))) continue;
       const summary = { sessionId, seq, pinCount: pins.length, messageCount: messages.length, updatedAt };
@@ -98,23 +91,8 @@ export function listBoardSummaries(dataDir, { includePinTitle = false } = {}) {
   return summaries;
 }
 
-function writeJson(file, value) {
-  const temp = `${file}.${randomUUID()}.tmp`;
-  try {
-    fs.writeFileSync(temp, JSON.stringify(value), { flag: "wx", mode: 0o600 });
-    const deadline = Date.now() + 1000;
-    while (true) {
-      try {
-        fs.renameSync(temp, file);
-        return;
-      } catch (error) {
-        if (!["EBUSY", "EPERM", "EACCES"].includes(error.code) || Date.now() >= deadline) throw error;
-        Atomics.wait(pause, 0, 0, 10);
-      }
-    }
-  } finally {
-    fs.rmSync(temp, { force: true });
-  }
+function writeJson(file, value, { fsync = false } = {}) {
+  atomicWriteFileSync(file, JSON.stringify(value), { mode: 0o600, fsync });
 }
 
 function ownerAlive(pid) {
@@ -149,16 +127,23 @@ function tryLock(lockPath) {
   try {
     fs.writeFileSync(fd, String(process.pid));
   } catch (error) {
-    fs.closeSync(fd);
-    fs.rmSync(lockPath, { force: true });
-    throw error;
+    releaseLock(lockPath, fd, error);
   }
   return fd;
 }
 
-function releaseLock(lockPath, fd) {
-  fs.closeSync(fd);
-  fs.unlinkSync(lockPath);
+function releaseLock(lockPath, fd, firstError) {
+  try {
+    fs.closeSync(fd);
+  } catch (error) {
+    firstError ??= error;
+  }
+  try {
+    fs.unlinkSync(lockPath);
+  } catch (error) {
+    firstError ??= error;
+  }
+  if (firstError) throw firstError;
 }
 
 function reclaimLock(lockPath) {
@@ -190,15 +175,22 @@ function updateBoard(dataDir, sessionId, change, signal) {
     Atomics.wait(pause, 0, 0, 10 + Math.floor(Math.random() * 15));
     fd = tryLock(lockPath);
   }
+  let firstError;
   try {
     const board = loadBoard(file, sessionId);
     const result = change(board);
     board.updatedAt = new Date().toISOString();
-    writeJson(file, board);
-    signal?.(board, result);
+    writeJson(file, board, { fsync: true });
+    try {
+      signal?.(board, result);
+    } catch (error) {
+      process.emitWarning(`Board committed; wake signal update failed (${error.code || error.name}).`);
+    }
     return result;
+  } catch (error) {
+    firstError = error;
   } finally {
-    releaseLock(lockPath, fd);
+    releaseLock(lockPath, fd, firstError);
   }
 }
 

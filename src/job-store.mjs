@@ -2,6 +2,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
+import {
+  TRANSIENT_FILE_ERRORS, atomicWriteFileSync, parseStoreJson, removeFileWithRetry, retryFileOperation,
+} from "./atomic-file.mjs";
 import { DEFAULT_DRAGON_SPEAK_LEVEL, normalizeDragonSpeakLevel } from "./dragon-speak.mjs";
 import { sanitizeRateLimitsRecord } from "./rate-limits.mjs";
 import { parseSemver } from "./update-check.mjs";
@@ -177,32 +180,12 @@ const RUNNER_HEARTBEAT_STALE_MS = 120_000;
 const JOB_ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
 const NONCE_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
 const TURN_INPUT_PATTERN = /^[a-zA-Z0-9_-]+\.w\d+\.[a-zA-Z0-9_-]{1,64}\.json(?:\.[a-zA-Z0-9_-]+\.[a-f0-9]+\.tmp)?$/;
-const TRANSIENT_FILE_ERRORS = new Set(["EBUSY", "EPERM", "EACCES"]);
 const TRANSIENT_SIGNAL_ERRORS = new Set(["ENOENT", ...TRANSIENT_FILE_ERRORS]);
 const SIGNAL_WRITE_RETRY_ERRORS = new Set([...TRANSIENT_FILE_ERRORS, "EINTR", "EAGAIN", "EMFILE", "ENFILE"]);
 const FILE_WAIT = new Int32Array(new SharedArrayBuffer(4));
 const activeLocks = new Set();
 const RATE_LIMITS_FIELDS = ["primary", "secondary", "credits"];
 const RATE_LIMITS_LOCK_WAIT_MS = 500;
-
-function retryFileOperation(operation, budgetMs = 1500) {
-  const deadline = performance.now() + budgetMs;
-  let delay = 15;
-  while (true) {
-    try {
-      return operation();
-    } catch (error) {
-      const remaining = deadline - performance.now();
-      if (!TRANSIENT_FILE_ERRORS.has(error.code) || remaining <= 0) throw error;
-      Atomics.wait(FILE_WAIT, 0, 0, Math.min(remaining, delay + Math.random() * 10));
-      delay = Math.min(250, delay * 2);
-    }
-  }
-}
-
-function removeFileWithRetry(filePath, budgetMs = 300) {
-  retryFileOperation(() => fs.rmSync(filePath, { force: true }), budgetMs);
-}
 
 function loadJson(filePath, fallback) {
   try {
@@ -221,29 +204,20 @@ function loadJsonStrict(filePath, fallbackOnEnoent) {
   }
 }
 
-function saveJson(filePath, value, instanceId, { mode, compact = false, renameBudgetMs } = {}) {
-  const text = compact ? JSON.stringify(value) : JSON.stringify(value, null, 2);
-  saveText(filePath, text, instanceId, { mode, renameBudgetMs });
-}
-
-function saveText(filePath, text, instanceId, { mode, renameBudgetMs } = {}) {
-  const owner = JOB_ID_PATTERN.test(instanceId ?? "") ? instanceId : "tmp";
-  const tmp = `${filePath}.${owner}.${crypto.randomBytes(8).toString("hex")}.tmp`;
-  const cleanupDeadline = renameBudgetMs === undefined ? Infinity : performance.now() + renameBudgetMs;
+function loadStoreJson(filePath, validate, fallbackOnEnoent) {
+  let buf;
   try {
-    fs.writeFileSync(tmp, text, { encoding: "utf8", mode, flag: "wx" });
-    retryFileOperation(() => fs.renameSync(tmp, filePath), renameBudgetMs ?? 1000);
+    buf = retryFileOperation(() => fs.readFileSync(filePath), 300);
   } catch (error) {
-    if (error.code !== "EEXIST" || error.syscall !== "open") {
-      try {
-        // An explicit retry budget also caps cleanup of a failed write.
-        removeFileWithRetry(tmp, Math.min(300, Math.max(0, cleanupDeadline - performance.now())));
-      } catch (cleanupError) {
-        throw new AggregateError([error, cleanupError], `Could not write ${path.basename(filePath)} or remove its temporary file`);
-      }
-    }
+    if (error.code === "ENOENT" && fallbackOnEnoent !== undefined) return fallbackOnEnoent;
     throw error;
   }
+  return parseStoreJson(buf, path.basename(filePath), validate);
+}
+
+function saveJson(filePath, value, instanceId, { compact = false, ...options } = {}) {
+  const text = compact ? JSON.stringify(value) : JSON.stringify(value, null, 2);
+  atomicWriteFileSync(filePath, text, { instanceId, ...options });
 }
 
 function sanitizeSettings(raw) {
@@ -725,16 +699,23 @@ function createJobStore({ dataDir, instanceId }) {
   const RATE_LIMITS_LOCK = path.join(DATA_DIR, "rate-limits.lock");
   fs.mkdirSync(SIGNALS_DIR, { recursive: true });
 
-  let settings = sanitizeSettings(loadJson(SETTINGS_FILE, {}));
+  let settings = { ...DEFAULT_SETTINGS };
+  refreshSettings();
 
-  function refreshSettings() {
-    const next = sanitizeSettings(loadJson(SETTINGS_FILE, settings));
-    settings = { ...next, revision: Math.max(next.revision, settings.revision) };
+  function refreshSettings(onError) {
+    try {
+      const next = loadSettingsStrict(settings);
+      settings = { ...next, revision: Math.max(next.revision, settings.revision) };
+    } catch (error) {
+      onError?.(error);
+    }
     return { ...settings };
   }
 
-  function loadSettingsStrict() {
-    return sanitizeSettings(loadJsonStrict(SETTINGS_FILE, {}));
+  function loadSettingsStrict(fallback = {}) {
+    return sanitizeSettings(loadStoreJson(SETTINGS_FILE, (value) =>
+      value !== null && typeof value === "object" && !Array.isArray(value) &&
+      (value.sandbox === undefined || SANDBOX_ENUM.safeParse(value.sandbox).success), fallback));
   }
 
   function updateSettingsLocked(mutator) {
@@ -745,7 +726,7 @@ function createJobStore({ dataDir, instanceId }) {
       const next = { ...current };
       mutator(next);
       const persisted = sanitizeSettings({ ...next, revision: revision + 1 });
-      saveJson(SETTINGS_FILE, persisted, instanceId);
+      saveJson(SETTINGS_FILE, persisted, instanceId, { fsync: true });
       settings = persisted;
       return { ...settings };
     });
@@ -916,8 +897,7 @@ function createJobStore({ dataDir, instanceId }) {
   }
 
   function loadJobsStrict({ allowMissing = true } = {}) {
-    const records = allowMissing ? loadJsonStrict(JOBS_FILE, []) : loadJsonStrict(JOBS_FILE);
-    if (!Array.isArray(records)) throw new Error("jobs.json must contain an array of job records.");
+    const records = loadStoreJson(JOBS_FILE, Array.isArray, allowMissing ? [] : undefined);
     return records.map(sanitizeJob).filter(Boolean);
   }
 
@@ -938,18 +918,18 @@ function createJobStore({ dataDir, instanceId }) {
   // Snapshots are shared by server readers only. Writers always load fresh, mutable records under lock.
   let jobsSnapshot;
 
-  function loadJobsSnapshot() {
+  function inspectJobsSnapshot() {
     const stamp = jobsFileStamp();
-    if (stamp !== undefined && stamp === jobsSnapshot?.stamp) return jobsSnapshot.jobs;
+    if (stamp !== undefined && stamp === jobsSnapshot?.stamp) return { jobs: jobsSnapshot.jobs };
     jobsSnapshot = undefined;
     let jobs;
     try {
       // Never cache an empty fallback for a transient read error (including ENOENT after a successful stat).
       jobs = loadJobsStrict({ allowMissing: stamp === "missing" });
-    } catch {
-      return [];
+    } catch (error) {
+      return { jobs: [], error };
     }
-    if (stamp === undefined || (stamp === "missing" && jobs.length)) return jobs;
+    if (stamp === undefined || (stamp === "missing" && jobs.length)) return { jobs };
     const pending = [jobs];
     while (pending.length) {
       const value = pending.pop();
@@ -959,7 +939,11 @@ function createJobStore({ dataDir, instanceId }) {
       }
     }
     jobsSnapshot = { stamp, jobs };
-    return jobs;
+    return { jobs };
+  }
+
+  function loadJobsSnapshot() {
+    return inspectJobsSnapshot().jobs;
   }
 
   function createJobsMonitor(read = loadJobs) {
@@ -1018,7 +1002,8 @@ function createJobStore({ dataDir, instanceId }) {
   }
 
   function writeLaunchError(jobId, whipCount, message) {
-    saveText(launchErrorPath(jobId, whipCount), sliceResponseText(String(message).trim(), 500), instanceId, { mode: 0o600 });
+    atomicWriteFileSync(launchErrorPath(jobId, whipCount), sliceResponseText(String(message).trim(), 500),
+      { instanceId, mode: 0o600 });
   }
 
   function readLaunchError(jobId, whipCount) {
@@ -1148,7 +1133,7 @@ function createJobStore({ dataDir, instanceId }) {
   function writeTurnInput(jobId, whipCount, nonce, payload) {
     const filename = turnInputPath(jobId, whipCount, nonce);
     fs.mkdirSync(TURNS_DIR, { recursive: true, mode: 0o700 });
-    saveJson(filename, payload, instanceId, { mode: 0o600 });
+    saveJson(filename, payload, instanceId, { mode: 0o600, fsync: true });
   }
 
   function readTurnInput(jobId, whipCount, nonce) {
@@ -1221,7 +1206,7 @@ function createJobStore({ dataDir, instanceId }) {
       let terminalCount = 0;
       const retained = jobs.filter((job) => job.status === "running" || job.worktreePath || isLiveForeignJob(job) ||
         terminalCount++ < MAX_HISTORY_JOBS || finishing.get(job.jobId) === job.whipCount);
-      saveJson(JOBS_FILE, retained, instanceId, { compact: true });
+      saveJson(JOBS_FILE, retained, instanceId, { compact: true, fsync: true });
       jobsSnapshot = undefined;
       beforeRelease?.();
       // Serialize publication with deletion, sharing one retry budget across the batch.
@@ -1292,7 +1277,8 @@ function createJobStore({ dataDir, instanceId }) {
     refreshSettings, loadSettingsStrict, updateSettingsLocked, enforceSandbox,
     loadCachedModels, isModelCacheStale, saveCachedModels,
     loadRateLimits, reserveRateLimitsOrder, commitRateLimitsObservation, recordRateLimitsFailure,
-    loadJobsStrict, loadJobs, loadJobsSnapshot, createJobsMonitor, isLiveForeignJob, isJobOwnerAlive, updateJobs: updateJobsLocked, reconcileStaleJobs,
+    loadJobsStrict, loadJobs, loadJobsSnapshot, inspectJobsSnapshot, createJobsMonitor,
+    isLiveForeignJob, isJobOwnerAlive, updateJobs: updateJobsLocked, reconcileStaleJobs,
     signalName, writeCompletionSignal, readCompletionSignal, waitForTurnCompletion,
     turnInputPath, writeTurnInput, readTurnInput, removeTurnInput, sweepExpiredTurnInputs,
     abortSignalPath, writeAbortSignal, readAbortSignal, removeAbortSignal,

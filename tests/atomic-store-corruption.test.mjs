@@ -1,0 +1,309 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { atomicWriteFileSync, StoreCorruptError } from "../src/atomic-file.mjs";
+import { boardKey, clearBoard, postBoardMessage, readBoard } from "../src/board-store.mjs";
+import { createJobStore } from "../src/job-store.mjs";
+import { createJobPoller } from "../src/server-polling.mjs";
+
+const sid = "session";
+const boardName = boardKey(sid) + ".json";
+const message = { from: "agent", body: "hello" };
+const zeros = Buffer.alloc(128);
+
+function fixture(t) {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "atomic-store-"));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 3 }));
+  return createJobStore({ dataDir, instanceId: "inst_" + process.pid + "_abcd" });
+}
+
+test("atomic writes flush UTF-8 bytes before close and retry only the rename", (t) => {
+  const { JOBS_FILE: file } = fixture(t);
+  fs.writeFileSync(file, "old");
+  const sync = t.mock.method(fs, "fsyncSync");
+  const write = t.mock.method(fs, "writeFileSync");
+  const close = t.mock.method(fs, "closeSync");
+  const rename = fs.renameSync;
+  let attempts = 0;
+  t.mock.method(fs, "renameSync", (tmp, dest) => {
+    assert.equal(close.mock.callCount(), 1);
+    assert.equal(fs.readFileSync(dest, "utf8"), "old");
+    if (++attempts === 1) throw Object.assign(new Error(), { code: "EBUSY" });
+    rename(tmp, dest);
+  });
+  atomicWriteFileSync(file, "任务", { fsync: true });
+  const [fd, bytes] = write.mock.calls[0].arguments;
+  assert.deepEqual(bytes, Buffer.from("任务"));
+  assert.equal(typeof fd, "number");
+  assert.equal(sync.mock.callCount(), 1);
+  assert.deepEqual(sync.mock.calls[0].arguments, [fd]);
+  assert.deepEqual(close.mock.calls[0].arguments, [fd]);
+  assert.equal(attempts, 2);
+  assert.equal(fs.readFileSync(file, "utf8"), "任务");
+  fs.renameSync.mock.restore();
+  atomicWriteFileSync(file, "signal", { fsync: false });
+  assert.equal(sync.mock.callCount(), 1);
+});
+
+test("exclusive open collision never removes the other writer's temporary file", (t) => {
+  const { JOBS_FILE: file } = fixture(t);
+  const open = fs.openSync;
+  let other;
+  t.mock.method(fs, "openSync", (tmp, flags, mode) => {
+    assert.equal(flags, "wx");
+    other = tmp;
+    const fd = open(tmp, "wx");
+    fs.writeFileSync(fd, "other");
+    fs.closeSync(fd);
+    return open(tmp, flags, mode);
+  });
+  assert.throws(() => atomicWriteFileSync(file, "mine"), { code: "EEXIST" });
+  fs.openSync.mock.restore();
+  assert.equal(fs.readFileSync(other, "utf8"), "other");
+  assert.equal(fs.existsSync(file), false);
+});
+
+for (const method of ["writeFileSync", "fsyncSync"]) {
+  test(method + " failure closes and removes only the temporary file", (t) => {
+    const { JOBS_FILE: file, DATA_DIR: dir } = fixture(t);
+    fs.writeFileSync(file, "old");
+    const failure = new Error(method);
+    const close = t.mock.method(fs, "closeSync");
+    const fail = t.mock.method(fs, method, () => { throw failure; });
+    assert.throws(() => atomicWriteFileSync(file, "new", { fsync: true }), (error) => error === failure);
+    assert.deepEqual(close.mock.calls[0].arguments, [fail.mock.calls[0].arguments[0]]);
+    assert.equal(fs.readFileSync(file, "utf8"), "old");
+    assert.ok(!fs.readdirSync(dir).some((name) => name.endsWith(".tmp")));
+  });
+}
+
+test("secondary close and cleanup failures preserve the primary error", (t) => {
+  const { JOBS_FILE: file } = fixture(t);
+  const errors = ["sync", "close", "cleanup"].map((name) => new Error(name));
+  const close = fs.closeSync;
+  t.mock.method(fs, "fsyncSync", () => { throw errors[0]; });
+  t.mock.method(fs, "closeSync", (fd) => { close(fd); throw errors[1]; });
+  const cleanup = t.mock.method(fs, "rmSync", () => { throw errors[2]; });
+  assert.throws(() => atomicWriteFileSync(file, "new", { fsync: true }), (error) => {
+    assert.ok(error instanceof AggregateError);
+    assert.deepEqual(error.errors, errors);
+    return true;
+  });
+  cleanup.mock.restore();
+  assert.equal(fs.existsSync(file), false);
+});
+
+test("only jobs, settings, turn inputs and main boards use fsync", (t) => {
+  const store = fixture(t);
+  const sync = t.mock.method(fs, "fsyncSync");
+  store.updateJobs(() => []);
+  assert.equal(sync.mock.callCount(), 1);
+  store.updateSettingsLocked(() => {});
+  assert.equal(sync.mock.callCount(), 2);
+  store.writeTurnInput("j", 1, "nonce", { prompt: "test" });
+  assert.equal(sync.mock.callCount(), 3);
+  postBoardMessage(store.DATA_DIR, sid, message);
+  assert.equal(sync.mock.callCount(), 4);
+  const now = new Date().toISOString();
+  store.writeHeartbeat("j", 1, "owner", now);
+  store.writeCompletionSignal({ jobId: "j", whipCount: 1, status: "completed" });
+  store.writeAbortSignal("j", 1, { ownerInstanceId: "owner", reason: "stop", requestedAt: now });
+  store.writeLaunchError("j", 1, "error");
+  store.reserveRateLimitsOrder();
+  store.saveCachedModels(store.loadCachedModels());
+  assert.equal(sync.mock.callCount(), 4);
+});
+
+test("corrupt jobs are classified from bytes, preserved, and never cached", (t) => {
+  const store = fixture(t);
+  const poll = createJobPoller(store, { inspect: true });
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  for (const [data, reason] of [
+    [zeros, "ALL_ZERO"], ["", "EMPTY_FILE"], ['[{"prompt":"private"\0', "INVALID_JSON"], ["{}", "INVALID_SCHEMA"],
+  ]) {
+    fs.writeFileSync(store.JOBS_FILE, data);
+    const { error } = store.inspectJobsSnapshot();
+    assert.ok(error instanceof StoreCorruptError);
+    assert.equal(error.code, "STORE_CORRUPT");
+    assert.equal(error.reason, reason);
+    assert.ok(error.message.includes("jobs.json（" + Buffer.byteLength(data) + " 字节）"));
+    assert.match(error.message, /原文件已保留、未自动覆盖.*备份.*worktree/);
+    assert.doesNotMatch(error.message, /\0|private|prompt|Unexpected token/);
+    assert.ok(!error.message.includes(store.DATA_DIR));
+    assert.deepEqual(store.loadJobsSnapshot(), []);
+    now += 4_000;
+    assert.equal(poll({ background: true }).error.reason, reason);
+    assert.throws(() => store.updateJobs(() => []), { code: "STORE_CORRUPT", reason });
+    assert.deepEqual(fs.readFileSync(store.JOBS_FILE), Buffer.from(data));
+  }
+  fs.writeFileSync(store.JOBS_FILE, '[{"jobId":"ok","status":"completed"}]');
+  const { jobs, error } = store.inspectJobsSnapshot();
+  assert.equal(error, undefined);
+  assert.equal(jobs[0].jobId, "ok");
+  assert.equal(store.loadJobsSnapshot(), jobs);
+  assert.equal(poll().jobs, jobs);
+});
+
+test("unreadable jobs keep their I/O error and are retried on the next snapshot", (t) => {
+  const store = fixture(t);
+  fs.writeFileSync(store.JOBS_FILE, "[]");
+  const busy = Object.assign(new Error(), { code: "EBUSY" });
+  const read = t.mock.method(fs, "readFileSync", () => { throw busy; });
+  assert.equal(store.inspectJobsSnapshot().error, busy);
+  read.mock.restore();
+  assert.equal(store.inspectJobsSnapshot().error, undefined);
+});
+
+test("corrupt settings cannot weaken the sandbox or be overwritten", (t) => {
+  const store = fixture(t);
+  for (const data of [zeros, "[]", '{"sandbox":"invalid"}', '{"sandbox":']) {
+    fs.writeFileSync(store.SETTINGS_FILE, data);
+    assert.throws(() => store.enforceSandbox("workspace-write"), { code: "STORE_CORRUPT" });
+    assert.throws(() => store.updateSettingsLocked(() => {}), { code: "STORE_CORRUPT" });
+    assert.deepEqual(fs.readFileSync(store.SETTINGS_FILE), Buffer.from(data));
+  }
+});
+
+test("board signal failures warn after commit, corrupt boards reject reads and writes", (t) => {
+  const { DATA_DIR: dir, SIGNALS_DIR: signals } = fixture(t);
+  const warnings = t.mock.method(process, "emitWarning", () => {});
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (tmp, file) => {
+    if (path.dirname(file) === signals) throw Object.assign(new Error(), { code: "EIO" });
+    rename(tmp, file);
+  });
+  assert.equal(postBoardMessage(dir, sid, message).seq, 1);
+  assert.equal(postBoardMessage(dir, sid, message).seq, 2);
+  assert.equal(clearBoard(dir, sid, { message_seqs: [1] }).removedMessages, 1);
+  assert.equal(warnings.mock.callCount(), 3);
+  assert.equal(readBoard(dir, sid).messages[0].seq, 2);
+  const file = path.join(dir, "boards", boardName);
+  fs.writeFileSync(file, zeros);
+  assert.throws(() => readBoard(dir, sid), { code: "BOARD_CORRUPT", reason: "ALL_ZERO" });
+  assert.throws(() => clearBoard(dir, sid), { code: "BOARD_CORRUPT" });
+  assert.deepEqual(fs.readFileSync(file), zeros);
+});
+
+test("board lock release still unlinks on close failure and reports the first error", (t) => {
+  const { DATA_DIR: dir } = fixture(t);
+  const open = fs.openSync;
+  const close = fs.closeSync;
+  const unlink = fs.unlinkSync;
+  let lockFd;
+  t.mock.method(fs, "openSync", (file, ...args) => {
+    const fd = open(file, ...args);
+    if (file.endsWith(".lock")) lockFd = fd;
+    return fd;
+  });
+  t.mock.method(fs, "closeSync", (fd) => {
+    close(fd);
+    if (fd === lockFd) throw new Error("lock close");
+  });
+  t.mock.method(fs, "unlinkSync", (file) => {
+    unlink(file);
+    throw new Error("lock unlink");
+  });
+  assert.throws(() => postBoardMessage(dir, sid, message), /lock close/);
+  assert.equal(fs.existsSync(path.join(dir, "boards", boardName + ".lock")), false);
+});
+
+async function withMcp(store, boardOnly, run) {
+  const script = boardOnly ? "../scripts/board-mcp.mjs" : "../src/server.mjs";
+  const args = [fileURLToPath(new URL(script, import.meta.url)), "--data-dir", store.DATA_DIR];
+  if (boardOnly) args.push("--session-id", sid, "--agent-name", "agent");
+  // Keep metadata and update probes offline throughout the test.
+  store.saveCachedModels(store.loadCachedModels());
+  store.recordRateLimitsFailure({ cooldownMs: 60_000 });
+  const transport = new StdioClientTransport({
+    command: process.execPath, args, stderr: "pipe", env: { CODEX_OVERSEER_DISABLE_UPDATE_CHECK: "1" },
+  });
+  const client = new Client({ name: "corruption-test", version: "1" });
+  try {
+    await client.connect(transport);
+    await run((name, args = {}) => client.callTool({
+      name, arguments: boardOnly ? args : { session_id: sid, ...args },
+    }));
+  } finally {
+    await client.close();
+  }
+}
+
+function checkDiagnostic(result, code, file) {
+  const text = result.content[0].text;
+  assert.equal(result.isError, true, text);
+  assert.ok(text.startsWith("[" + code + "] " + file), text);
+  assert.match(text, /128 字节.*0x00.*未自动覆盖/);
+  assert.doesNotMatch(text, /\0|private|Unexpected token|未找到任务|没有 Codex 任务记录|\n\s+at /);
+}
+
+test("MCP surfaces corrupt jobs and settings and recovers without a restart", async (t) => {
+  const store = fixture(t);
+  store.updateSettingsLocked((next) => { next.sandbox = "read-only"; });
+  fs.writeFileSync(store.JOBS_FILE, zeros);
+  await withMcp(store, false, async (call) => {
+    const turn = { prompt: "private", wait_seconds: 0 };
+    for (const [name, args] of [
+      ["codex_status"], ["codex_trace", { job_id: "j" }],
+      ["codex_dispatch", turn], ["codex_whip", { ...turn, job_id: "j" }],
+    ]) {
+      checkDiagnostic(await call(name, args), "STORE_CORRUPT", "jobs.json");
+    }
+    assert.deepEqual(fs.readFileSync(store.JOBS_FILE), zeros);
+    assert.deepEqual(fs.readdirSync(store.TURNS_DIR), []);
+    for (const tool of ["app_get_snapshot", "open_codex_monitor"]) {
+      const { structuredContent: snap } = await call(tool);
+      assert.match(snap.engine.lastError, /\[STORE_CORRUPT\] jobs\.json/);
+      assert.equal(snap.settings.sandbox, "read-only");
+    }
+    fs.writeFileSync(store.JOBS_FILE, JSON.stringify([{
+      jobId: "j", sessionId: sid, threadId: "thread", status: "completed",
+    }]));
+    assert.match((await call("codex_status")).content[0].text, /j \[completed\]/);
+    assert.equal((await call("app_get_snapshot")).structuredContent.engine.lastError, undefined);
+    fs.writeFileSync(store.SETTINGS_FILE, zeros);
+    checkDiagnostic(await call("codex_dispatch", turn), "STORE_CORRUPT", "settings.json");
+    checkDiagnostic(await call("codex_whip", { ...turn, job_id: "j" }), "STORE_CORRUPT", "settings.json");
+    assert.deepEqual(fs.readFileSync(store.SETTINGS_FILE), zeros);
+  });
+});
+
+test("MCP isolates a corrupt session board in both snapshots and both servers", async (t) => {
+  const store = fixture(t);
+  postBoardMessage(store.DATA_DIR, "other", message);
+  postBoardMessage(store.DATA_DIR, sid, message);
+  const file = path.join(store.DATA_DIR, "boards", boardName);
+  const original = fs.readFileSync(file);
+  fs.writeFileSync(file, zeros);
+  const pin = { key: "k", title: "title", content: "private" };
+  for (const boardOnly of [true, false]) {
+    await withMcp(store, boardOnly, async (call) => {
+      const tools = [["board_read"], ["board_post", { body: "private" }], ["board_pin", pin]];
+      if (!boardOnly) tools.push(["board_clear"], ["app_board_post", { body: "private" }],
+        ["app_board_pin", pin], ["app_board_unpin", { key: "k" }], ["app_board_clear"]);
+      for (const [name, args] of tools) {
+        checkDiagnostic(await call(name, args), "BOARD_CORRUPT", "boards/" + boardName);
+      }
+      assert.deepEqual(fs.readFileSync(file), zeros);
+      if (boardOnly) return;
+      for (const tool of ["app_get_snapshot", "open_codex_monitor"]) {
+        const { structuredContent: snap } = await call(tool);
+        assert.match(snap.engine.lastError, /\[BOARD_CORRUPT\] boards\//);
+        assert.equal(snap.board, null);
+        assert.ok(snap.settings);
+      }
+      const other = (await call("app_get_snapshot", { session_id: "other" })).structuredContent;
+      assert.equal(other.engine.lastError, undefined);
+      assert.equal(other.board.seq, 1);
+      fs.writeFileSync(file, original);
+      const repaired = (await call("app_get_snapshot")).structuredContent;
+      assert.equal(repaired.board.seq, 1);
+      assert.equal(repaired.engine.lastError, undefined);
+    });
+  }
+});

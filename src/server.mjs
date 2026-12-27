@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
+import { StoreCorruptError } from "./atomic-file.mjs";
 import {
   boardClearFields, boardPinFields, boardPostFields, boardReadFields, clearBoard, listBoardSummaries,
   postBoardMessage, readBoard, removeBoardPin, upsertBoardPin,
@@ -65,7 +66,7 @@ const QUOTA_UNSUPPORTED_RECHECK_MS = 30 * 60_000;
 const QUOTA_RETRY_COOLDOWN_MS = 15_000;
 const MODEL_RETRY_COOLDOWN_MS = 10 * 60_000;
 
-const reconcileIfNeeded = createJobPoller(store);
+const reconcileIfNeeded = createJobPoller(store, { inspect: true });
 let metadataProbeInFlight;
 let modelRefreshPending = false;
 let nextModelRetryAt = 0;
@@ -75,8 +76,18 @@ function findScopedJob(jobs, jobId, sessionId) {
   return jobs.find((job) => job.jobId === jobId && (!sessionId || job.sessionId === sessionId));
 }
 
+function storeReadError(file, error) {
+  if (error instanceof StoreCorruptError) return error;
+  return new Error(`读取 ${file} 失败（${error.code || error.name}），请重试。`);
+}
+
+function checkedJobs({ jobs, error }) {
+  if (error) throw storeReadError("jobs.json", error);
+  return jobs;
+}
+
 function findJob(jobId, sessionId) {
-  return findScopedJob(store.loadJobsSnapshot(), jobId, sessionId);
+  return findScopedJob(checkedJobs(store.inspectJobsSnapshot()), jobId, sessionId);
 }
 
 function jobNotFound(jobId) {
@@ -179,12 +190,25 @@ function abortJob(jobId, sessionId, reason, expectedWhipCount) {
   return result;
 }
 
-function engineSnapshot(jobs) {
+function engineSnapshot(jobs, lastError = lastEngineError) {
   return {
-    state: metadataProbeInFlight?.showModelStatus ? "starting" : lastEngineError ? "error" : "idle",
+    state: metadataProbeInFlight?.showModelStatus ? "starting" : lastError ? "error" : "idle",
     runningJobs: jobs.filter((job) => job.status === "running").length,
-    lastError: lastEngineError,
+    lastError,
   };
+}
+
+function snapshotState(sessionId, { jobs, error }) {
+  const warnings = [];
+  if (error) warnings.push(storeReadError("jobs.json", error).message);
+  const settings = store.refreshSettings((failure) => warnings.push(storeReadError("settings.json", failure).message));
+  let board = null;
+  try {
+    if (sessionId) board = readBoard(DATA_DIR, sessionId);
+  } catch (failure) {
+    warnings.push(storeReadError("当前会话黑板", failure).message);
+  }
+  return { engine: engineSnapshot(jobs, warnings.join("\n") || undefined), settings, board };
 }
 
 function saveProbedRateLimits(res, order) {
@@ -356,12 +380,13 @@ function jobMutationSessionId(explicit, extra) {
 
 // Compact snapshot for model-facing tools, bounded below Antigravity's 1 MiB limit.
 function buildCompactSnapshot(selectedJobId, sessionId) {
-  const jobs = reconcileIfNeeded();
+  const snapshot = reconcileIfNeeded();
+  const { jobs } = snapshot;
+  const { engine, settings, board } = snapshotState(sessionId, snapshot);
   const sessionJobs = sessionId ? jobs.filter((job) => job.sessionId === sessionId) : [];
   const target = sessionJobs.find((job) => job.jobId === selectedJobId) ?? sessionJobs[0];
-  const board = sessionId ? readBoard(DATA_DIR, sessionId) : null;
   return {
-    engine: engineSnapshot(jobs),
+    engine,
     activeSessionId: sessionId,
     scope: "session",
     counts: {
@@ -369,7 +394,7 @@ function buildCompactSnapshot(selectedJobId, sessionId) {
       all: jobs.length,
     },
     models: store.loadCachedModels(),
-    settings: store.refreshSettings(),
+    settings,
     jobs: sessionJobs.slice(0, 20).map((job) => summarizeJob(job, false)),
     selectedJob: target ? { ...summarizeJob(target, false), events: [] } : null,
     board: board ? { seq: board.seq, pinCount: board.pins.length, messageCount: board.messages.length } : null,
@@ -409,7 +434,8 @@ function buildSessionDirectory(allJobs) {
 
 // Full snapshot for app-only sidebar polling with on-demand git and turn details.
 async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId,
-  { includePrompts = false, includeResponses = false, allJobs = reconcileIfNeeded() } = {}) {
+  { includePrompts = false, includeResponses = false, snapshot = reconcileIfNeeded() } = {}) {
+  const { jobs: allJobs } = snapshot;
   const sessionJobs = sessionId ? allJobs.filter((job) => job.sessionId === sessionId) : [];
   const effectiveScope = scope === "session" ? "session" : "all";
   const scopedJobs = effectiveScope === "session" ? sessionJobs : allJobs;
@@ -453,13 +479,13 @@ async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId,
     };
   }
 
-  const settings = store.refreshSettings();
+  const { engine, settings, board } = snapshotState(sessionId, snapshot);
   return {
     version: VERSION,
     quota: buildQuotaView(store.loadRateLimits(), Date.now()),
     update: updateChecker.getUpdateView({ dismissedVersion: settings.dismissedUpdateVersion }),
     configServiceTier: readLocalConfigServiceTier(),
-    engine: engineSnapshot(allJobs),
+    engine,
     activeSessionId: sessionId,
     scope: effectiveScope,
     history,
@@ -485,7 +511,7 @@ async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId,
       return { ...summary, workspace, canDelete };
     }),
     selectedJob,
-    board: sessionId ? readBoard(DATA_DIR, sessionId) : null,
+    board,
     boardAgentNames: [...new Set(sessionJobs.map((j) => j.agentName))],
   };
 }
@@ -914,7 +940,7 @@ server.registerTool(
   async (args, extra) => {
     const sid = extractSessionId(args.session_id, extra);
     assertConversationScope(sid, extra);
-    const jobs = reconcileIfNeeded();
+    const jobs = checkedJobs(reconcileIfNeeded());
     if (!args.job_id) {
       const list = sid ? jobs.filter((job) => job.sessionId === sid) : jobs;
       const cachedModels = list.length > 0 ? store.loadCachedModels() : [];
@@ -1104,6 +1130,7 @@ server.registerTool("board_clear", {
     const summary = clearBoard(DATA_DIR, session_id, options);
     return textResult(JSON.stringify(summary));
   } catch (error) {
+    if (error instanceof StoreCorruptError) return textResult(error.message, true);
     return textResult(`清理黑板失败: ${error?.message || String(error)}`, true);
   }
 });
@@ -1174,17 +1201,17 @@ server.registerTool(
   },
   async (args, extra) => {
     const sid = appSessionId(args, extra);
-    const allJobs = reconcileIfNeeded();
+    const snapshot = reconcileIfNeeded();
     const snap = await buildAppSnapshot(
       args?.job_id,
       Boolean(args?.refresh_git),
       args.scope ?? "session",
       sid,
-      { allJobs, includePrompts: args.include_prompts, includeResponses: args.include_responses }
+      { snapshot, includePrompts: args.include_prompts, includeResponses: args.include_responses }
     );
     setImmediate(() => {
       void maybeRefreshStaleModels();
-      maybeScheduleQuotaRefresh(allJobs);
+      if (!snapshot.error) maybeScheduleQuotaRefresh(snapshot.jobs);
     });
     updateChecker.maybeScheduleCheck();
     return { content: [{ type: "text", text: "ok" }], structuredContent: snap };
@@ -1376,11 +1403,11 @@ server.registerTool("app_cleanup_worktree", {
   });
   if (res.code === "NOT_FOUND") return jobNotFound(args.job_id);
   // 无归属历史任务不应让传输层 sessionId 改变侧栏当前绑定的会话。
-  const allJobs = reconcileIfNeeded();
-  const snapshotSid = scope === "all" && !allJobs.find((job) => job.jobId === args.job_id)?.sessionId ? undefined : sid;
+  const snapshot = reconcileIfNeeded();
+  const snapshotSid = scope === "all" && !snapshot.jobs.find((job) => job.jobId === args.job_id)?.sessionId ? undefined : sid;
   return {
     ...textResult(res.message, !res.ok),
-    structuredContent: { ...await buildAppSnapshot(args.job_id, false, scope, snapshotSid, { allJobs }), cleanup: res },
+    structuredContent: { ...await buildAppSnapshot(args.job_id, false, scope, snapshotSid, { snapshot }), cleanup: res },
   };
 });
 

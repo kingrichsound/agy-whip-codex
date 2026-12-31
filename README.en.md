@@ -55,7 +55,8 @@ A lightweight native **Google Antigravity** plugin for **Antigravity + OpenAI Co
 - **Per-Model Speed Tiers (`Fast` / `Ultrafast`)**: Discovers each model's supported `service_tier` dynamically (follow `~/.codex/config.toml`, Standard, `Fast`, or `Ultrafast`), with sidebar defaults and one-off overrides on `codex_dispatch` / `codex_whip`.
 - **Workspace Indicator & Colored Diff**: Shows sandbox + directory/worktree state side by side, click-to-copy full path, and clickable file pills that open directly in Antigravity.
 - **Multi-Turn Markdown & One-Click Whip**: Shared `Raw / MD` toggle (`marked` + `DOMPurify`), last 20 turns of replies and prompts, plus same-thread rework feedback.
-- **Parallel Worktrees & Blackboard**: Run multiple Codex roles concurrently in isolated detached Git worktrees with a `session_id`-scoped blackboard and `fs.watch` wakeup. Clean up a worktree from the sidebar's job details, with an extra confirmation for dirty or orphaned worktrees.
+- **Parallel Worktrees & Blackboard**: Run multiple Codex roles concurrently in isolated detached Git worktrees with a `session_id`-scoped blackboard and `fs.watch` wakeup.
+- **Worktree cleanup** in the sidebar removes clean worktrees and detaches verified missing ones in batches. Changes, ignored files, unmerged commits and orphaned worktrees require individual confirmation in job details. **Clear** only removes eligible history. Switch sessions in the global sidebar to clean up another session. The model still calls `codex_worktree_cleanup` one job at a time.
 - **Optional GPT-Speak Toggle (L0–L3)**: Off (`L0`) by default; styles Overseer → Codex prompts in over-hedged "GPT-Speak" only, keeping user chat and code untouched.
 
 ---

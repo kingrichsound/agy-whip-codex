@@ -580,6 +580,28 @@
       font-size: 11.5px;
       text-align: right;
     }
+    .history-actions {
+      display: flex;
+      align-items: center;
+      margin-left: auto;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+    #batch-progress, #batch-result {
+      background: var(--surface-subtle);
+      border-radius: var(--radius-md);
+      color: var(--ink-2);
+      font-size: 12px;
+      padding: 6px 10px;
+      line-height: 1.6;
+    }
+    #batch-result { display: flex; align-items: flex-start; gap: 6px; }
+    #batch-result details { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+    #batch-result summary { cursor: pointer; color: var(--ink-1); }
+    #batch-items { max-height: 180px; overflow: auto; }
+    #batch-items > * { display: block; padding: 6px; text-align: left; }
+    #batch-items button { color: var(--accent); width: 100%; overflow-wrap: anywhere; }
+    #batch-items span { display: block; font-size: 11px; color: var(--ink-2); }
 
     .scope-pills {
       display: inline-flex;
@@ -1109,15 +1131,28 @@
     <section class="surface">
       <div class="jobs-toolbar">
         <span class="section-title">任务监控</span>
-        <div style="display:flex; align-items:center; gap:6px;">
-          <div class="scope-pills" id="scope-pills" role="tablist">
-            <button type="button" class="scope-btn active" data-scope="session" role="tab">当前会话 (未绑定)</button>
-            <button type="button" class="scope-btn" data-scope="all" role="tab">全部历史</button>
-          </div>
+        <div class="scope-pills" id="scope-pills" role="tablist">
+          <button type="button" class="scope-btn active" data-scope="session" role="tab">当前会话 (未绑定)</button>
+          <button type="button" class="scope-btn" data-scope="all" role="tab">全部历史</button>
+        </div>
+        <div class="history-actions">
           <button type="button" id="btn-clear-history" aria-describedby="clear-history-hint" disabled>清空</button>
+          <button type="button" class="soft" id="btn-cleanup-worktrees" title="仅安全清理干净或已消失的 Worktree，有风险的任务需逐条确认" disabled>清理 Worktree (0)</button>
         </div>
       </div>
       <div id="clear-history-hint" hidden></div>
+      <div id="batch-progress" class="action-row" hidden>
+        <span id="batch-status" role="status"></span>
+        <button type="button" id="btn-batch-cancel" disabled>取消</button>
+      </div>
+      <div id="batch-result" hidden>
+        <details open>
+          <summary id="batch-heading"></summary>
+          <div id="batch-summary"></div>
+          <div id="batch-items"></div>
+        </details>
+        <button type="button" id="btn-batch-close" aria-label="关闭清理结果">关闭</button>
+      </div>
       <div class="jobs-list" id="jobs-list">
         <div class="empty">当前面板尚未绑定到具体会话。可在上方下拉框选择会话，或在对话中派发新任务后自动绑定。</div>
       </div>

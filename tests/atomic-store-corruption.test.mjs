@@ -3,15 +3,20 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { atomicWriteFileSync, StoreCorruptError } from "../src/atomic-file.mjs";
 import { boardKey, clearBoard, postBoardMessage, readBoard } from "../src/board-store.mjs";
+import { worktreeGit } from "../src/codex-runtime.mjs";
 import { createJobStore } from "../src/job-store.mjs";
 import { createJobPoller } from "../src/server-polling.mjs";
+import { createWorktreeBatch } from "../src/worktree-batch.mjs";
+import { createWorktreeCleanup } from "../src/worktree-cleanup.mjs";
 
 const sid = "session";
+const instanceId = "inst_" + process.pid + "_abcd";
 const boardName = boardKey(sid) + ".json";
 const message = { from: "agent", body: "hello" };
 const zeros = Buffer.alloc(128);
@@ -19,7 +24,7 @@ const zeros = Buffer.alloc(128);
 function fixture(t) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "atomic-store-"));
   t.after(() => fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 3 }));
-  return createJobStore({ dataDir, instanceId: "inst_" + process.pid + "_abcd" });
+  return createJobStore({ dataDir, instanceId });
 }
 
 test("atomic writes flush UTF-8 bytes before close and retry only the rename", (t) => {
@@ -128,6 +133,7 @@ test("corrupt jobs are classified from bytes, preserved, and never cached", (t) 
     [zeros, "ALL_ZERO"], ["", "EMPTY_FILE"], ['[{"prompt":"private"\0', "INVALID_JSON"], ["{}", "INVALID_SCHEMA"],
     ['[{"jobId":"ok","status":"completed"},{"status":"running"}]', "INVALID_SCHEMA"],
     ['[{"jobId":"  ","status":"running"}]', "INVALID_SCHEMA"],
+    ['[{"jobId":"j","status":"completed"},{"jobId":"j","status":"running","sessionId":"other"}]', "INVALID_SCHEMA"],
     ['[{"jobId":"j","status":"sunning"}]', "INVALID_SCHEMA"],
     ['[{"jobId":"j","status":"running","changedFiles":{}}]', "INVALID_SCHEMA"],
     ['[{"jobId":"j","status":"running","changedFiles":[null]}]', "INVALID_SCHEMA"],
@@ -170,6 +176,85 @@ test("unreadable jobs keep their I/O error and are retried on the next snapshot"
   read.mock.restore();
   assert.equal(store.inspectJobsSnapshot().error, undefined);
 });
+
+// 首项使用真实 Git 工作树，后两项用于发现损坏后仍启动下一项的错误。
+async function batchFixture(t) {
+  const store = fixture(t);
+  const origin = path.join(fs.realpathSync(store.DATA_DIR), "repo");
+  await worktreeGit(store.DATA_DIR, ["init", "-q", "-b", "main", origin]);
+  const tree = (await worktreeGit(origin, ["write-tree"])).trim();
+  const base = (await worktreeGit(origin, ["-c", "user.name=Test", "-c", "user.email=test@example.org",
+    "-c", "commit.gpgSign=false", "commit-tree", tree, "-m", "base"])).trim();
+  const jobs = ["first", "second", "third"].map((jobId) => ({
+    jobId, status: "completed", sessionId: sid, whipCount: 0, originRepoRoot: origin,
+    worktreeBase: base, worktreePath: path.join(store.WORKTREES_DIR, jobId),
+  }));
+  await worktreeGit(origin, ["worktree", "add", "-q", "--detach", jobs[0].worktreePath, base]);
+  fs.writeFileSync(store.JOBS_FILE, JSON.stringify(jobs));
+  const cleanup = createWorktreeCleanup({ store, instanceId });
+  return { store, cleanup, tree: jobs[0].worktreePath };
+}
+
+for (const [stage, injectAt] of [
+  ["initial snapshot", 0], ["claim", 1], ["fingerprint", 2], ["commit after removal", 3], ["resume", null],
+]) {
+  test("batch stops on corrupt jobs at " + stage, async (t) => {
+    const { store, tree, cleanup } = await batchFixture(t);
+    const bytes = Buffer.from('[{"prompt":"private","path":' + JSON.stringify(tree));
+    const corrupt = () => fs.writeFileSync(store.JOBS_FILE, bytes);
+    const diagnostic = new StoreCorruptError("jobs.json", bytes.length, "INVALID_JSON", "STORE_CORRUPT").message;
+    const update = store.updateJobs;
+    let writes = 0;
+    let atFailure;
+    t.mock.method(store, "updateJobs", (...args) => {
+      if (++writes === injectAt) {
+        atFailure = store.loadJobsStrict()[0];
+        corrupt();
+      }
+      return update(...args);
+    });
+    const clean = t.mock.method(cleanup, "cleanupJobWorktree");
+    const batch = createWorktreeBatch({ store, cleanup, maxItems: injectAt === null ? 1 : 8 });
+    const context = { sessionId: sid, scope: "session" };
+    async function settle(result) {
+      const deadline = performance.now() + 15_000;
+      while (result.phase === "running" && performance.now() < deadline) {
+        await delay(5);
+        result = batch.status({ ...context, batchId: result.batchId });
+      }
+      return result;
+    }
+    if (injectAt === 0) corrupt();
+    let result = await settle(batch.start({ ...context, requestId: "corruption-test" }));
+    if (injectAt === null) {
+      assert.equal(result.phase, "paused");
+      assert.equal(result.cleaned, 1);
+      corrupt();
+      result = await settle(batch.continue({ ...context, batchId: result.batchId, cursor: result.cursor }));
+    }
+    assert.equal(result.phase, "failed");
+    assert.equal(result.error, diagnostic);
+    assert.equal(result.hasMore, false);
+    assert.deepEqual(fs.readFileSync(store.JOBS_FILE), bytes);
+    assert.equal(fs.existsSync(tree), injectAt !== null && injectAt < 3);
+    assert.equal(result.cleaned, injectAt === null ? 1 : 0);
+    if (injectAt === null) {
+      assert.ok(clean.mock.callCount() <= 2);
+    } else if (injectAt === 0) {
+      assert.equal(clean.mock.callCount(), 0);
+      assert.equal(writes, 0);
+    } else {
+      assert.equal(clean.mock.callCount(), 1);
+      assert.equal(writes, injectAt);
+      assert.equal(atFailure.worktreeCleanupOwner, injectAt > 1 ? instanceId : undefined);
+      assert.equal(Boolean(atFailure.worktreeCleanupVerifiedFingerprint), injectAt === 3);
+      const outcome = await clean.mock.calls[0].result;
+      assert.equal(outcome.code, "STORE_CORRUPT");
+      assert.equal(outcome.storeCorrupt, true);
+      assert.equal(outcome.message, diagnostic);
+    }
+  });
+}
 
 test("corrupt settings cannot weaken the sandbox or be overwritten", (t) => {
   const store = fixture(t);
@@ -313,6 +398,16 @@ test("MCP surfaces corrupt jobs and settings and recovers without a restart", as
     ]) {
       checkDiagnostic(await call(name, args), "STORE_CORRUPT", "jobs.json");
     }
+    const tool = "app_cleanup_worktrees_batch";
+    const failed = await call(tool, { action: "start", request_id: "corruption-test" });
+    checkDiagnostic(failed, "STORE_CORRUPT", "jobs.json");
+    const { batch, engine } = failed.structuredContent;
+    assert.equal(batch.phase, "failed");
+    assert.equal(batch.error, failed.content[0].text);
+    assert.equal(engine.lastError, batch.error);
+    const status = await call(tool, { action: "status", batch_id: batch.batchId });
+    checkDiagnostic(status, "STORE_CORRUPT", "jobs.json");
+    assert.deepEqual(status.structuredContent, { batch });
     assert.deepEqual(fs.readFileSync(store.JOBS_FILE), zeros);
     assert.deepEqual(fs.readdirSync(store.TURNS_DIR), []);
     for (const tool of ["app_get_snapshot", "open_codex_monitor"]) {
@@ -325,6 +420,8 @@ test("MCP surfaces corrupt jobs and settings and recovers without a restart", as
     }]));
     assert.match((await call("codex_status")).content[0].text, /j \[completed\]/);
     assert.equal((await call("app_get_snapshot")).structuredContent.engine.lastError, undefined);
+    const recovered = await call(tool, { action: "start", request_id: "repaired" });
+    assert.equal(recovered.structuredContent.batch.phase, "done");
     fs.writeFileSync(store.SETTINGS_FILE, '{"randbox":"read-only"}');
     const { structuredContent: snap } = await call("app_get_snapshot");
     assert.match(snap.engine.lastError, /\[STORE_CORRUPT\] settings\.json/);

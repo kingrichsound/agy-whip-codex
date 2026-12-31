@@ -902,7 +902,7 @@ function createJobStore({ dataDir, instanceId }) {
       (job.changedFiles === undefined || (Array.isArray(job.changedFiles) &&
         job.changedFiles.every((file) => isJsonObject(file) && typeof file.path === "string" &&
           typeof file.status === "string" && (file.fileUri === undefined || typeof file.fileUri === "string"))))
-    ), allowMissing ? [] : undefined);
+    ) && new Set(jobs.map((job) => job.jobId)).size === jobs.length, allowMissing ? [] : undefined);
     return records.map(sanitizeJob).filter(Boolean);
   }
 
@@ -1200,16 +1200,23 @@ function createJobStore({ dataDir, instanceId }) {
     }
   }
 
-  function updateJobsLocked(change, { beforeRelease } = {}) {
+  function updateJobsLocked(change, { beforeRelease, preserveHistory = false } = {}) {
     const evictedIds = withFileLock(JOBS_LOCK, instanceId, () => {
       const jobs = loadJobsStrict();
       const previousIds = new Set(jobs.map((job) => job.jobId));
+      // 清理事务只能淘汰本次刚解除关联的记录。先为既有历史留位，避免顺序靠前的
+      // Worktree 解除关联时挤掉其他会话的记录，也不借认领或释放之机裁剪旧数据。
+      const existing = preserveHistory
+        ? new Set(jobs.filter((job) => job.status !== "running" && !job.worktreePath))
+        : null;
       const signals = change(jobs);
       if (signals === undefined) return;
       if (!Array.isArray(signals)) throw new TypeError("A jobs update must return an array of completion records.");
       const finishing = new Map(signals.map((job) => [job.jobId, job.whipCount]));
-      let terminalCount = 0;
-      const retained = jobs.filter((job) => job.status === "running" || job.worktreePath || isLiveForeignJob(job) ||
+      // 其他实例仍存活时，它的终态历史同样占一个名额，不能让本次清理透支后续写入的容量。
+      let terminalCount = existing?.size ?? 0;
+      const retained = jobs.filter((job) => job.status === "running" || job.worktreePath ||
+        (existing ? existing.has(job) : isLiveForeignJob(job)) ||
         terminalCount++ < MAX_HISTORY_JOBS || finishing.get(job.jobId) === job.whipCount);
       saveJson(JOBS_FILE, retained, instanceId, { compact: true, fsync: true });
       jobsSnapshot = undefined;
@@ -1234,6 +1241,7 @@ function createJobStore({ dataDir, instanceId }) {
         }
       }, "signal directory read");
     }
+    return evictedIds;
   }
 
   function reconcileStaleJobs({ now = Date.now(), relaunchUnclaimed } = {}) {

@@ -27,6 +27,7 @@ import { buildQuotaView, normalizeRateLimitsPayload } from "./rate-limits.mjs";
 import { createJobPoller, quotaRefreshAllowed } from "./server-polling.mjs";
 import { createUpdateChecker, parseGithubRepoSlug } from "./update-check.mjs";
 import { canAccessAppJob, createWorktreeCleanup } from "./worktree-cleanup.mjs";
+import { createWorktreeBatch } from "./worktree-batch.mjs";
 import { formatJobWorkspace } from "./workspace.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -51,7 +52,9 @@ const store = createJobStore({
   instanceId: INSTANCE_ID,
 });
 const { DATA_DIR } = store;
-const { cleanupJobWorktree, isWorktreeCleanupBusy } = createWorktreeCleanup({ store, instanceId: INSTANCE_ID });
+const cleanup = createWorktreeCleanup({ store, instanceId: INSTANCE_ID });
+const { cleanupJobWorktree, isWorktreeCleanupBusy, isCleanupCwdBusy } = cleanup;
+const worktreeBatch = createWorktreeBatch({ store, cleanup });
 const APP_URI = "ui://codex-overseer/monitor.html";
 const PKG_MANIFEST = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, "package.json"), "utf8"));
 const VERSION = PKG_MANIFEST.version;
@@ -410,6 +413,7 @@ function compareActivity(a, b) {
 
 function buildSessionDirectory(allJobs) {
   const sessions = new Map();
+  const pending = new Set();
   for (const { sessionId, firstPinTitle, pinCount, messageCount, updatedAt } of
     listBoardSummaries(DATA_DIR, { includePinTitle: true })) {
     sessions.set(sessionId, { sessionId, label: firstPinTitle, jobCount: 0, runningCount: 0, pinCount, messageCount, updatedAt });
@@ -418,6 +422,7 @@ function buildSessionDirectory(allJobs) {
   for (const job of [...allJobs].sort(compareActivity)) {
     const { sessionId } = job;
     if (!sessionId) continue;
+    if (job.worktreePath || job.status === "running") pending.add(sessionId);
     let session = sessions.get(sessionId);
     if (!session) {
       session = { sessionId, label: "", jobCount: 0, runningCount: 0, pinCount: 0, messageCount: 0, updatedAt: job.updatedAt };
@@ -429,10 +434,9 @@ function buildSessionDirectory(allJobs) {
     if (compareActivity(session, job) > 0) session.updatedAt = job.updatedAt;
   }
 
-  return [...sessions.values()].sort(compareActivity).slice(0, 30).map((session) => ({
-    ...session,
-    label: session.label || session.sessionId.slice(0, 12),
-  }));
+  return [...sessions.values()].sort(compareActivity)
+    .filter((session, i) => i < 30 || pending.has(session.sessionId))
+    .map((session) => ({ ...session, label: session.label || session.sessionId.slice(0, 12) }));
 }
 
 // Full snapshot for app-only sidebar polling with on-demand git and turn details.
@@ -442,11 +446,18 @@ async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId,
   const sessionJobs = sessionId ? allJobs.filter((job) => job.sessionId === sessionId) : [];
   const effectiveScope = scope === "session" ? "session" : "all";
   const scopedJobs = effectiveScope === "session" ? sessionJobs : allJobs;
-  const history = { clearable: 0, blockedByWorktree: 0, running: 0 };
+  const history = { clearable: 0, blockedByWorktree: 0, running: 0, cleanupCandidates: 0, otherSessionWorktrees: 0 };
   for (const job of scopedJobs) {
-    if (job.status === "running") history.running++;
-    else if (job.worktreePath) history.blockedByWorktree++;
-    else history.clearable++;
+    const accessible = canAccessAppJob(job, effectiveScope, sessionId);
+    if (job.status === "running") {
+      history.running++;
+    } else if (job.worktreePath) {
+      history.blockedByWorktree++;
+      if (!accessible) history.otherSessionWorktrees++;
+      else if (!isWorktreeCleanupBusy(job)) history.cleanupCandidates++;
+    } else if (accessible) {
+      history.clearable++;
+    }
   }
   // All History can list every job, but details for session jobs require that session's binding.
   const target =
@@ -510,7 +521,7 @@ async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId,
         delete summary.worktreePath;
         delete summary.originRepoRoot;
       }
-      const canDelete = job.status !== "running" && !job.worktreePath;
+      const canDelete = job.status !== "running" && !job.worktreePath && canAccessAppJob(job, effectiveScope, sessionId);
       return { ...summary, workspace, canDelete };
     }),
     selectedJob,
@@ -767,6 +778,7 @@ server.registerTool(
     });
     try {
       store.updateJobs((jobs) => {
+        if (isCleanupCwdBusy(jobs, job.cwd)) throw new Error("工作目录所在的 Worktree 正在清理，无法派发任务。");
         job.launchDeadlineAt = new Date(Date.now() + LAUNCH_CLAIM_DEADLINE_MS).toISOString();
         jobs.unshift(job);
         return [];
@@ -826,6 +838,8 @@ server.registerTool(
           message = `任务 ${args.job_id} 尚无 threadId，无法续接返工。`;
         } else if (target.status === "running") {
           message = `任务 ${args.job_id} 仍在运行中，请先等待完成或中止后再返工。`;
+        } else if (isCleanupCwdBusy(jobs, target.cwd)) {
+          message = "工作目录所在的 Worktree 正在清理，无法续接返工。";
         } else if (target.originRepoRoot && (!target.worktreePath || target.worktreeCleanupOwner ||
             target.cwd !== target.worktreePath || !fs.existsSync(target.worktreePath))) {
           message = `任务 ${args.job_id} 的独立 worktree 不可用，无法续接返工。`;
@@ -1384,6 +1398,36 @@ server.registerTool(
   }
 );
 
+server.registerTool("app_cleanup_worktrees_batch", {
+  title: "App Cleanup Worktrees",
+  description: "Run or inspect a safe cleanup slice for terminal worktrees in the bound sidebar context.",
+  inputSchema: z.object({
+    ...APP_SNAPSHOT_SELECTION,
+    action: z.enum(["start", "status", "continue", "cancel"]),
+    request_id: z.string().trim().min(1).max(128).optional(),
+    batch_id: z.string().uuid().optional(),
+    cursor: z.string().uuid().optional(),
+  }).strict(),
+  _meta: APP_ONLY_META,
+}, async (args, extra) => {
+  const sid = jobMutationSessionId(args.session_id, extra);
+  const scope = args.scope ?? (sid ? "session" : "all");
+  if (sid === null || (scope === "session" && !sid)) return textResult("会话冲突或未绑定，无法操作清理批次。", true);
+  const start = args.action === "start";
+  if (Boolean(args.request_id) !== start || Boolean(args.batch_id) === start ||
+      Boolean(args.cursor) !== (args.action === "continue")) {
+    return textResult("清理动作与请求标识、批次标识或续跑凭据不匹配。", true);
+  }
+  const batch = worktreeBatch[args.action]({
+    sessionId: sid, scope, batchId: args.batch_id, requestId: args.request_id, cursor: args.cursor,
+  });
+  const snapshot = args.action === "status" ? {} : await buildAppSnapshot(args.selected_job_id, false, scope, sid);
+  return {
+    ...textResult(batch.error ?? batch.phase, batch.phase === "failed"),
+    structuredContent: { ...snapshot, batch },
+  };
+});
+
 server.registerTool("app_cleanup_worktree", {
   title: "App Cleanup Worktree",
   description: "Check or clean a terminal job's worktree using the current sidebar selection and confirmation.",
@@ -1407,7 +1451,8 @@ server.registerTool("app_cleanup_worktree", {
   if (res.code === "NOT_FOUND") return jobNotFound(args.job_id);
   // 无归属历史任务不应让传输层 sessionId 改变侧栏当前绑定的会话。
   const snapshot = reconcileIfNeeded();
-  const snapshotSid = scope === "all" && !snapshot.jobs.find((job) => job.jobId === args.job_id)?.sessionId ? undefined : sid;
+  const snapshotSid = scope === "all" && !args.session_id &&
+    !snapshot.jobs.find((job) => job.jobId === args.job_id)?.sessionId ? undefined : sid;
   return {
     ...textResult(res.message, !res.ok),
     structuredContent: { ...await buildAppSnapshot(args.job_id, false, scope, snapshotSid, { snapshot }), cleanup: res },
@@ -1436,7 +1481,7 @@ server.registerTool(
       if (!job || job.status === "running" || job.worktreePath) return;
       jobs.splice(jobs.indexOf(job), 1);
       return [];
-    });
+    }, { preserveHistory: true });
     if (!job) return jobNotFound(args.job_id);
     if (job.status === "running" || job.worktreePath) {
       const snap = await buildAppSnapshot(args.job_id, false, scope, sid);
@@ -1465,16 +1510,17 @@ server.registerTool(
     _meta: APP_ONLY_META,
   },
   async (args, extra) => {
-    const sid = appSessionId(args, extra);
+    const sid = jobMutationSessionId(args.session_id, extra);
+    if (sid === null) return textResult("会话冲突，无法清空历史。", true);
     const scope = args.scope || (sid ? "session" : "all");
     if (scope === "all" || sid) {
       store.updateJobs((jobs) => {
         const retained = jobs.filter((job) => job.status === "running" || job.worktreePath ||
-          (scope === "session" && (!sid || job.sessionId !== sid)));
+          !canAccessAppJob(job, scope, sid));
         if (retained.length === jobs.length) return;
         jobs.splice(0, jobs.length, ...retained);
         return [];
-      });
+      }, { preserveHistory: true });
     }
     const snap = await buildAppSnapshot(undefined, false, scope, sid);
     return { content: [{ type: "text", text: "cleared" }], structuredContent: snap };

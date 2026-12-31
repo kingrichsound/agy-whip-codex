@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { gitEnvironment, prepareWorktree } from "../src/codex-runtime.mjs";
-import { createJobStore, summarizeJob } from "../src/job-store.mjs";
+import { createJobStore, MAX_HISTORY_JOBS, summarizeJob } from "../src/job-store.mjs";
 import { createWorktreeCleanup } from "../src/worktree-cleanup.mjs";
 
 function git(cwd, ...args) {
@@ -397,15 +397,24 @@ test("registered and orphaned jobs enforce the same session binding", async (t) 
   assert.equal((await cleanup({ sessionId: "owner", force: true })).code, "ORPHAN_REMOVED");
 });
 
-test("unscoped app confirmations survive transport changes and model cleanup is idempotent", async (t) => {
-  const { root, tree } = await fixture(t);
-  await fs.writeFile(path.join(tree, "new"), "dirty");
+async function withCleanupClient(store, run) {
   const client = new Client({ name: "cleanup-test", version: "1" });
   const server = fileURLToPath(new URL("../src/server.mjs", import.meta.url));
   try {
     await client.connect(new StdioClientTransport({
-      command: process.execPath, args: [server, "--data-dir", root], env: process.env,
+      command: process.execPath, args: [server, "--data-dir", store.DATA_DIR], cwd: store.DATA_DIR,
+      env: { CODEX_OVERSEER_DISABLE_UPDATE_CHECK: "1", CODEX_BINARY_PATH: process.execPath },
     }));
+    await run(client);
+  } finally {
+    await client.close();
+  }
+}
+
+test("unscoped app confirmations survive transport changes and model cleanup is idempotent", async (t) => {
+  const { store, tree } = await fixture(t);
+  await fs.writeFile(path.join(tree, "new"), "dirty");
+  await withCleanupClient(store, async (client) => {
     const check = (sessionId, args) => client.callTool({
       name: "app_cleanup_worktree", _meta: { sessionId },
       arguments: { scope: "all", job_id: "job", whip_count: 0, ...args },
@@ -419,7 +428,259 @@ test("unscoped app confirmations survive transport changes and model cleanup is 
     const repeat = await client.callTool({ name: "codex_worktree_cleanup", arguments: { job_id: "job" } });
     assert.equal(repeat.isError, false);
     assert.match(repeat.content[0].text, /没有待清理/);
-  } finally {
-    await client.close();
+  });
+});
+
+test("同路径换仓后，公共目录不一致不能解除已消失的关联", async (t) => {
+  const { origin, tree, store, update, cleanup } = await fixture(t);
+  git(origin, "worktree", "remove", tree);
+  update(([job]) => { job.originGitCommonDir = path.join(origin, ".git"); });
+  await fs.rename(origin, origin + "-old");
+  git(origin + "-old", "worktree", "add", "-q", "--detach", origin);
+  const result = await cleanup({ force: true });
+  assert.equal(result.code, "ORIGIN_UNKNOWN");
+  assert.equal(store.loadJobsStrict()[0].worktreePath, tree);
+});
+
+test("ALREADY_GONE 初筛后注册恢复且目录仍缺失，必须保留注册和关联", async (t) => {
+  const { origin, tree, store, cleanup } = await fixture(t);
+  git(origin, "worktree", "remove", tree);
+  const { lstat } = fs;
+  let probes = 0;
+  t.mock.method(fs, "lstat", async (file, options) => {
+    if (file === tree && ++probes === 2) {
+      git(origin, "worktree", "add", "-q", "--detach", tree);
+      git(origin, "worktree", "lock", tree);
+      await fs.rm(tree, { recursive: true });
+    }
+    return lstat(file, options);
+  });
+  const result = await cleanup();
+  assert.equal(result.classification, "ALREADY_GONE");
+  assert.equal(result.code, "GIT_LOCKED");
+  assert.equal(store.loadJobsStrict()[0].worktreePath, tree);
+  assert.match(git(origin, "worktree", "list", "--porcelain"), /^locked/m);
+});
+
+for (const unborn of [false, true]) {
+  test(`目录消失后仍保护独立 index 暂存内容，unborn=${unborn}`, async (t) => {
+    const { tree, origin, store, cleanup } = await fixture(t);
+    if (unborn) git(tree, "switch", "-q", "--orphan", "unborn");
+    await fs.writeFile(path.join(tree, "local"), "keep");
+    git(tree, "add", "local");
+    const index = path.join(origin, ".git", "worktrees", "job", "index");
+    const bytes = await fs.readFile(index);
+    await fs.rm(tree, { recursive: true });
+    const app = { source: "app", scope: "all", whipCount: 0 };
+    const result = await cleanup(app);
+    assert.equal(result.code, "DIRTY");
+    assert.equal(result.risk, "staged");
+    assert.equal(result.requiresForce, true);
+    assert.match(result.message, /管理目录.*暂存/);
+    assert.deepEqual(await fs.readFile(index), bytes);
+    assert.equal(store.loadJobsStrict()[0].worktreePath, tree);
+    assert.ok(result.confirmation);
+    const confirmed = await cleanup({ ...app, force: true, confirmation: result.confirmation });
+    assert.equal(confirmed.code, "REMOVED");
+    assert.equal(store.loadJobsStrict()[0].worktreePath, undefined);
+  });
+}
+
+test("缺失目录的管理目录、锁定或损坏的独立 index 无法验证时禁止注销", async (t) => {
+  const { tree, origin, store, cleanup } = await fixture(t);
+  const dir = path.join(origin, ".git", "worktrees", "job");
+  const index = path.join(dir, "index");
+  await fs.rm(tree, { recursive: true });
+  await fs.writeFile(index + ".lock", "");
+  assert.equal((await cleanup()).code, "UNVERIFIED_WORKTREE");
+  await fs.unlink(index + ".lock");
+  const bytes = await fs.readFile(index);
+  await fs.unlink(index);
+  assert.equal((await cleanup({ force: true })).code, "UNVERIFIED_WORKTREE");
+  await fs.writeFile(index, "broken");
+  assert.equal((await cleanup()).code, "GIT_FAILED");
+  await fs.writeFile(index, bytes);
+  await fs.rename(dir, path.join(path.dirname(dir), "unexpected"));
+  assert.equal((await cleanup()).code, "UNVERIFIED_WORKTREE");
+  assert.equal(store.loadJobsStrict()[0].worktreePath, tree);
+});
+
+test("注册缺失目录在最后一次目录复验时出现 index.lock，不注销正在写入的暂存区", async (t) => {
+  const { origin, tree, store, cleanup } = await fixture(t);
+  await fs.rm(tree, { recursive: true });
+  const lock = path.join(origin, ".git", "worktrees", "job", "index.lock");
+  const { lstat } = fs;
+  let probes = 0;
+  t.mock.method(fs, "lstat", async (file, options) => {
+    if (file === tree && ++probes === 3) await fs.writeFile(lock, "pending");
+    return lstat(file, options);
+  });
+  const result = await cleanup();
+  assert.equal(result.classification, "REGISTERED_MISSING");
+  assert.equal(result.code, "UNVERIFIED_WORKTREE");
+  assert.equal(await fs.readFile(lock, "utf8"), "pending");
+  assert.equal(store.loadJobsStrict()[0].worktreePath, tree);
+});
+
+test("干净的 unborn 独立 index 可安全注销，修改 index 后旧确认失效", async (t) => {
+  const { origin, tree, cleanup } = await fixture(t);
+  git(tree, "switch", "-q", "--orphan", "unborn");
+  const index = path.join(origin, ".git", "worktrees", "job", "index");
+  const empty = await fs.readFile(index);
+  await fs.writeFile(path.join(tree, "local"), "before");
+  git(tree, "add", "local");
+  const first = await fs.readFile(index);
+  await fs.writeFile(path.join(tree, "local"), "after");
+  git(tree, "add", "local");
+  await fs.rm(tree, { recursive: true });
+  const app = { source: "app", scope: "all", whipCount: 0 };
+  const { confirmation } = await cleanup(app);
+  assert.ok(confirmation);
+  await fs.writeFile(index, first);
+  assert.equal((await cleanup({ ...app, force: true, confirmation })).code, "STALE_CONFIRMATION");
+  await fs.writeFile(index, empty);
+  const result = await cleanup();
+  assert.equal(result.classification, "REGISTERED_MISSING");
+  assert.equal(result.code, "REMOVED");
+});
+
+test("子任务的原仓位于父 Worktree 内时跨会话阻断，强制清理也不能绕过", async (t) => {
+  const { store, tree, update, cleanup } = await fixture(t);
+  const child = { jobId: "child", sessionId: "other", cwd: tree, status: "running", events: [] };
+  await prepareWorktree(child, { worktreesDir: store.WORKTREES_DIR });
+  update((jobs) => jobs.push({ ...child, status: "completed" }));
+  for (const originRepoRoot of [tree, path.join(tree, "subdir")]) {
+    update((jobs) => { jobs[1].originRepoRoot = originRepoRoot; });
+    const result = await cleanup({ force: true });
+    assert.equal(result.code, "BUSY");
+    assert.match(result.message, /依赖.*子 Worktree/);
+    assert.doesNotMatch(result.message, /child|other/);
   }
+  update((jobs) => { jobs[1].originRepoRoot = tree; });
+  assert.equal((await cleanup({ jobId: "child", sessionId: "other" })).code, "REMOVED");
+  assert.equal((await cleanup()).code, "REMOVED");
+});
+
+for (const registered of [true, false]) {
+  test(`缺失目录在终验前出现新的运行占用，registered=${registered}`, async (t) => {
+    const { tree, origin, store, update, cleanup } = await fixture(t);
+    if (registered) await fs.rm(tree, { recursive: true });
+    else git(origin, "worktree", "remove", tree);
+    const inspect = store.inspectJobsSnapshot;
+    t.mock.method(store, "inspectJobsSnapshot", () => {
+      update((jobs) => jobs.push({ jobId: "new", status: "running", cwd: path.join(tree, "src") }));
+      return inspect();
+    }, { times: 1 });
+    const result = await cleanup();
+    assert.equal(result.code, "BUSY");
+    assert.equal(result.classification, registered ? "REGISTERED_MISSING" : "ALREADY_GONE");
+    assert.equal(store.loadJobsStrict()[0].worktreePath, tree);
+    assert.equal(store.loadJobsStrict()[0].worktreeCleanupOwner, undefined);
+    assert.equal(git(origin, "worktree", "list", "--porcelain").match(/^worktree /gm).length, registered ? 2 : 1);
+  });
+}
+
+test("删除前复核任务身份，终提交持锁期间再检查归属和运行占用", async (t) => {
+  const { store, tree, origin, update, cleanup } = await fixture(t);
+  const inspect = store.inspectJobsSnapshot;
+  const [original] = store.loadJobsStrict();
+  for (const [field, value] of Object.entries({
+    sessionId: "other", whipCount: 1, originRepoRoot: origin + "-other",
+    worktreePath: tree + "-other", originGitCommonDir: path.join(origin, ".git"),
+    worktreeCleanupOwner: "inst_0_another",
+  })) {
+    const mock = t.mock.method(store, "inspectJobsSnapshot", () => {
+      update(([job]) => { job[field] = value; });
+      return inspect();
+    }, { times: 1 });
+    assert.equal((await cleanup()).code, "OWNER_LOST", field);
+    mock.mock.restore();
+    assert.ok((await fs.stat(tree)).isDirectory());
+    assert.ok(store.loadJobsStrict()[0].worktreePath);
+    update((jobs) => { jobs[0] = { ...original }; });
+  }
+  const write = store.updateJobs;
+  t.mock.method(store, "updateJobs", (change, options) => write((jobs) => {
+    if (jobs[0].worktreeCleanupVerifiedFingerprint) {
+      jobs.push({ jobId: "late", status: "running", cwd: tree });
+    }
+    return change(jobs);
+  }, options));
+  assert.equal((await cleanup()).code, "BUSY");
+  await assert.rejects(fs.lstat(tree), { code: "ENOENT" });
+  assert.equal(store.loadJobsStrict()[0].worktreePath, tree);
+  assert.equal(store.loadJobsStrict()[0].worktreeCleanupOwner, undefined);
+});
+
+test("认领、指纹、失败释放和成功解除关联均保留既有历史，不写完成信号", async (t) => {
+  const { store, tree, cleanup } = await fixture(t);
+  const history = Array.from({ length: MAX_HISTORY_JOBS + 2 }, (_, index) => ({
+    jobId: "history-" + index, status: "completed", sessionId: "other",
+  }));
+  await fs.writeFile(store.JOBS_FILE, JSON.stringify([...store.loadJobsStrict(), ...history]));
+  const expected = history.map((job) => job.jobId);
+  const write = store.updateJobs;
+  const retained = [];
+  t.mock.method(store, "updateJobs", (...args) => {
+    const evictions = write(...args);
+    retained.push(store.loadJobsStrict().filter((job) => job.sessionId === "other").map((job) => job.jobId));
+    return evictions;
+  });
+  const file = path.join(tree, "local");
+  await fs.writeFile(file, "dirty");
+  assert.equal((await cleanup()).code, "DIRTY");
+  await fs.unlink(file);
+  const result = await cleanup();
+  assert.equal(result.code, "REMOVED");
+  assert.equal(result.historyEvicted, true);
+  assert.equal(retained.length, 5);
+  for (const ids of retained) assert.deepEqual(ids, expected);
+  assert.deepEqual(store.loadJobsStrict().map((job) => job.jobId), expected);
+  assert.deepEqual(await fs.readdir(store.SIGNALS_DIR), []);
+});
+
+test("批量清理拦截忽略文件，App 详情可逐条确认，模型单条行为兼容", async (t) => {
+  const { origin, tree, cleanup } = await fixture(t);
+  const file = path.join(tree, "secret.env");
+  await fs.appendFile(path.join(origin, ".git", "info", "exclude"), "\nsecret.env\n");
+  await fs.writeFile(file, "private");
+  const app = { source: "app", scope: "all", whipCount: 0 };
+  const batch = await cleanup({ ...app, batch: true });
+  assert.equal(batch.code, "DIRTY");
+  assert.equal(batch.risk, "ignored");
+  assert.equal(batch.confirmation, undefined);
+  assert.match(batch.message, /忽略文件.*逐条确认/);
+  assert.equal(await fs.readFile(file, "utf8"), "private");
+  const check = await cleanup(app);
+  assert.equal(check.risk, "ignored");
+  assert.ok(check.confirmation);
+  assert.equal((await cleanup()).code, "REMOVED");
+});
+
+test("Stdio 派活和返工避让其他会话已认领的 Worktree、子目录与软链别名", async (t) => {
+  const { store, tree, update } = await fixture(t);
+  const alias = path.join(store.DATA_DIR, "alias");
+  await fs.mkdir(path.join(tree, "src"));
+  await fs.symlink(tree, alias, process.platform === "win32" ? "junction" : "dir");
+  const direct = [tree, path.join(tree, "src"), path.join(alias, "src")].map((cwd, i) => ({
+    jobId: "direct-" + i, sessionId: "owner", threadId: "thread", status: "completed", cwd,
+  }));
+  update((jobs) => {
+    Object.assign(jobs[0], { sessionId: "private", worktreeCleanupOwner: `inst_${process.pid}_peer` });
+    jobs.push(...direct);
+  });
+  await withCleanupClient(store, async (client) => {
+    for (const { jobId, cwd } of direct) {
+      for (const [name, args] of [["codex_dispatch", { cwd }], ["codex_whip", { job_id: jobId }]]) {
+        const denied = await client.callTool({
+          name, arguments: { session_id: "owner", prompt: "test", wait_seconds: 0, ...args },
+        });
+        assert.equal(denied.isError, true);
+        assert.match(denied.content[0].text, /清理/);
+        assert.doesNotMatch(denied.content[0].text, /private|peer/);
+      }
+    }
+  });
+  assert.deepEqual(store.loadJobsStrict().map((job) => job.whipCount), [0, 0, 0, 0]);
+  assert.deepEqual(await fs.readdir(store.TURNS_DIR), []);
 });

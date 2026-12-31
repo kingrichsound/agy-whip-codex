@@ -36,6 +36,7 @@ pane.
 - `codex_trace(job_id, ...)` reads timestamped execution events on demand. When you need to verify what Codex executed, pass `types: ["cmd", "patch", "tool", "search", "error"]` to inspect commands, exit codes, touched file paths, tool calls, and errors. Pass the returned `next_offset` as `offset` to read the next page. The default `limit` is 30 and the maximum is 100.
 - `codex_abort`: Sends a native `turn/interrupt` signal to stop a running job.
 - `codex_worktree_cleanup(job_id, session_id, force?)` removes a terminal job's detached worktree. Never pass `force: true` without explicit user authorization to discard changes or remove an orphaned worktree.
+  Only the sidebar supports batch cleanup of clean or verified missing worktrees. Changes, ignored files, unmerged commits and orphaned worktrees require individual confirmation in job details. Keep calling `codex_worktree_cleanup` one job at a time.
 - `board_pin(session_id, key, title, content)` publishes a shared contract. `board_read(session_id, since_seq?, limit?)` reads it and the message feed. `board_post(session_id, body, type?, to?, from?)` posts a message. `board_clear(session_id, target?, pin_keys?, message_seqs?, before_seq?)` clears all pins and messages (default), clears one section (`target: "pins" | "messages"`), or selectively unpins contracts (`pin_keys`) and deletes messages (`message_seqs` or `before_seq` while keeping `seq` monotonic). Every board call requires the current Conversation ID.
 
 ## Overseer Dragon-Speak (Optional L0–L3)
